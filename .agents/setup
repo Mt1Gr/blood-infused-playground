@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+version=$(sed -nE 's/^[[:space:]]*toolchain: "([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' package.blood)
+: "${version:?Missing Blood toolchain pin in package.blood}"
+
+if ! command -v clang >/dev/null; then
+    echo 'Installing Clang'
+    time sudo apt-get update -qq
+    time sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang
+fi
+
+if [[ ! -x "$HOME/.blood/toolchains/v$version/blood" ]]; then
+    echo "Installing Blood $version"
+    time curl --compressed -fsSL --retry 3 "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh" | sh -s -- --version "$version"
+fi
+
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$HOME/.blood/toolchains/v$version/blood" "$HOME/.local/bin/blood"
+blood --version
+clang --version
