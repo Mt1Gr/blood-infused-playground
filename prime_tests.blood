@@ -1,0 +1,60 @@
+namespace bloodfft
+
+test "prime bases require a nonempty tail of supported radices" {
+    for n in [17u64, 31u64, 41u64] { assert automatic(n)?.kind == .Rader }
+    for n in [31u64 * 31, 41u64 * 41, 31u64 * 41, 17u64 * 19, 41u64 * 19] {
+        assert automatic(n)?.kind == .Bluestein
+    }
+    for n in [34u64, 62u64, 82u64, 17u64 * 17, 31u64 * 17, 31u64 * 13, 41u64 * 7, 1023u64, 1025u64] {
+        let p = Plan.new(n)?
+        assert p.algorithm() == .Mixed
+        for mode in [Mode.InPlace, Mode.Into, Mode.Destructive] {
+            assert p.scratch(.Split, mode) == Scratch { kernel: n, inner: 0, adapter: 0 }
+            assert p.scratch(.Interleaved, mode) == Scratch { kernel: n, inner: 0, adapter: n }
+        }
+        let work = p.workspace()
+        let r = Vec.filled<f32>(n, 0.25)
+        let s = Vec.filled<f32>(n, -0.5)
+        round_trip(p, mut r, mut s, mut work)?
+    }
+}
+
+test "prime composites and whole Bluestein match all DFT bins in both directions" {
+    for n in [1023u64, 1025u64] {
+        let p = Plan.new(n)?
+        let q = Plan64.new(n)?
+        let blue = Plan.bluestein(n, if n == 1023 { 2048u64 } else { 4096u64 })?
+        let work = blue.workspace()
+        let work64 = q.workspace()
+        let re: Vec<f32> = []
+        let im: Vec<f32> = []
+        let x: Vec<f64> = []
+        let y: Vec<f64> = []
+        let state = 17u64
+        for i in 0..n {
+            state = (75 * state + 17) % 65537
+            re.push(state.to_f32() / 32768.0 - 1.0)
+            state = (75 * state + 17) % 65537
+            im.push(state.to_f32() / 32768.0 - 1.0)
+            x.push(re[i].to_f64())
+            y.push(im[i].to_f64())
+        }
+        for dir in [Direction.Forward, Direction.Inverse] {
+            let r = re.clone()
+            let s = im.clone()
+            let u = x.clone()
+            let v = y.clone()
+            let br = re.clone()
+            let bi = im.clone()
+            blue.process_into(dir, re, im, mut br, mut bi, mut work)?
+            p.process_into(dir, re, im, mut r, mut s, mut work)?
+            q.process_into(dir, x, y, mut u, mut v, mut work64)?
+            for k in 0..n {
+                let (a, b) = dft_bin(re, im, k, dir == .Inverse)
+                assert std.f64.hypot(r[k].to_f64() - a, s[k].to_f64() - b) < 0.00005
+                assert std.f64.hypot(br[k].to_f64() - a, bi[k].to_f64() - b) < 0.00005
+                assert std.f64.hypot(u[k] - a, v[k] - b) < 1.0e-10
+            }
+        }
+    }
+}

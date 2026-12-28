@@ -1,0 +1,274 @@
+namespace bloodfft
+
+// Each stage starts at 2 * (half - 4), with contiguous real and imaginary
+// planes. Sample the same roots as scalar execution, including signed zeros.
+priv fn radix_table(n: u64) -> Vec<f32> {
+    let table = Vec.filled<f32>(2 * (n - 4), 0.0)
+    let step = -2.0 * std.f64.PI / n.to_f64()
+    let half = n / 2
+    let last = n - 8
+    for k in 0..half {
+        let w = rotation(step * k.to_f64())
+        table[last + k] = w.re
+        table[last + half + k] = w.im
+    }
+    // Every earlier stage uses alternate roots from the next stage.
+    // Populate it backwards so planning never needs another root buffer.
+    while half > 4 {
+        half = half / 2
+        let start = 2 * half - 8
+        for k in 0..(2 * half) { table[start + k] = table[start + 2 * half + 2 * k] }
+    }
+    // The second half of each fused stage holds W^(3k), not W^(k+n/4).
+    // Visit destinations away from the fixed point 3k = half + k so we
+    // always read a root before its slot is reused.
+    let width = 16u64
+    while width < n {
+        for start in [2 * width - 8, 3 * width - 8] {
+            for i in 0..(width / 2) {
+                let k = if i < width / 4 { width / 4 - 1 - i } else { i }
+                let t = 3 * k
+                table[start + width / 2 + k] = if t < width { table[start + t] } else { -table[start + t - width] }
+            }
+        }
+        width *= 4
+    }
+    table
+}
+
+// Only touch the first n entries: Bluestein may borrow a larger workspace.
+priv fn radix2(mut re: [f32], mut im: [f32], n: u64, table: Vec<Complex>, rotations: [f32]) {
+    let j = 0u64
+    for i in 1..n {
+        // Incrementing i flips its low trailing_zeros(i) + 1 bits.
+        // In reversed order the same carry flips the high bits.
+        j = j ^ (n - ((n / 2) >> i.trailing_zeros()))
+        if i < j {
+            re.swap(i, j)
+            im.swap(i, j)
+        }
+    }
+    let width = 2u64
+    // After bit reversal each quartet is in 0,2,1,3 order. Combine the
+    // first two stages using the exact roots 1 and -i, including inside
+    // Bluestein, without a separate permutation or more plan storage.
+    if n >= 4 {
+        let i = 0u64
+        while i < n {
+            let ar = re[i] + re[i + 1]
+            let ai = im[i] + im[i + 1]
+            let br = re[i] - re[i + 1]
+            let bi = im[i] - im[i + 1]
+            let cr = re[i + 2] + re[i + 3]
+            let ci = im[i + 2] + im[i + 3]
+            let dr = re[i + 2] - re[i + 3]
+            let di = im[i + 2] - im[i + 3]
+            re[i] = ar + cr
+            im[i] = ai + ci
+            re[i + 1] = br + di
+            im[i + 1] = bi - dr
+            re[i + 2] = ar - cr
+            im[i + 2] = ai - ci
+            re[i + 3] = br - di
+            im[i + 3] = bi + dr
+            i += 4
+        }
+        width = 8
+    }
+    radix_stages(mut re, mut im, n, table, rotations, width)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rotate_wide(x: simd<f32, 8>, y: simd<f32, 8>, w: [f32], t: u64, half: u64) -> (simd<f32, 8>, simd<f32, 8>) {
+    let wr = std.simd.f32x8.load_slice(w, t)
+    let wi = std.simd.f32x8.load_slice(w, t + half)
+    (std.simd.f32x8.fma(x, wr, std.simd.f32x8.neg(y * wi)), std.simd.f32x8.fma(x, wi, y * wr))
+}
+
+@inline(always)
+priv fn write_wide(mut re: [f32], mut im: [f32], i: u64, x: simd<f32, 8>, y: simd<f32, 8>) {
+    std.simd.f32x8.store_slice(x, mut re, i)
+    std.simd.f32x8.store_slice(y, mut im, i)
+}
+
+@overflow(wrap)
+priv fn radix_stages(mut re: [f32], mut im: [f32], n: u64, table: Vec<Complex>, rotations: [f32], start: u64) {
+    let width = start
+    if !rotations.is_empty() {
+        let wr = std.simd.f32x4.load_slice(rotations, 0)
+        let wi = std.simd.f32x4.load_slice(rotations, 4)
+        let i = 0u64
+        while i < n {
+            let x = std.simd.f32x4.load_slice(re, i)
+            let y = std.simd.f32x4.load_slice(im, i)
+            let r = std.simd.f32x4.load_slice(re, i + 4)
+            let s = std.simd.f32x4.load_slice(im, i + 4)
+            let (u, v) = rotate_four(r, s, wr, wi)
+            store_bins(mut re, mut im, i, x + u, y + v)
+            store_bins(mut re, mut im, i + 4, x - u, y - v)
+            i += 8
+        }
+        // Fixed early spans let the compiler hoist rotations and unroll
+        // the short inner loops. Larger spans share one implementation.
+        if n >= 32 { wide_stage(mut re, mut im, n, rotations, 16, true) }
+        if n >= 128 { wide_stage(mut re, mut im, n, rotations, 64, true) }
+        if n >= 512 { wide_stage(mut re, mut im, n, rotations, 256, true) }
+        width = if n >= 512 { 1024u64 } else if n >= 128 { 256u64 } else if n >= 32 { 64u64 } else { 16u64 }
+        while width < n {
+            wide_stage(mut re, mut im, n, rotations, width, true)
+            width *= 4
+        }
+        if width == n { wide_stage(mut re, mut im, n, rotations, width, false) }
+        return
+    }
+    if n >= 8 {
+        scalar_stage(mut re, mut im, n, table, 8, false)
+        width = 16
+    }
+    if n >= 32 {
+        scalar_stage(mut re, mut im, n, table, 16, true)
+        width = 64
+    }
+    if n >= 128 {
+        scalar_stage(mut re, mut im, n, table, 64, true)
+        width = 256
+    }
+    while width < n {
+        scalar_stage(mut re, mut im, n, table, width, true)
+        width *= 4
+    }
+    if width == n && n > 1 { scalar_stage(mut re, mut im, n, table, width, false) }
+}
+
+// Bit reversal presents the legs in 0,2,1,3 order. Rotate each nonzero
+// leg just once, then combine the odd difference with a quarter turn.
+@inline(always)
+@overflow(wrap)
+priv fn scalar_stage(mut re: [f32], mut im: [f32], n: u64, table: Vec<Complex>, width: u64, fused: bool) {
+    let half = width / 2
+    let step = if fused { 2 * width } else { width }
+    let stride = n / step
+    let base = 0u64
+    while base < n {
+        for k in 0..half {
+            let i = base + k
+            let x = re[i]
+            let y = im[i]
+            let t = k * stride
+            let w = table[if fused { 2 * t } else { t }]
+            let u = rotated_leg(re, im, i + half, w)
+            if fused {
+                let j = i + width
+                let a = rotated_leg(re, im, j, table[t])
+                let phase = 3 * t
+                let root = if phase < n / 2 { table[phase] } else {
+                    let z = table[phase - n / 2]
+                    Complex { re: -z.re, im: -z.im }
+                }
+                let b = rotated_leg(re, im, j + half, root)
+                let cr = a.re + b.re
+                let ci = a.im + b.im
+                let dr = a.im - b.im
+                let di = b.re - a.re
+                re[i] = (x + u.re) + cr
+                im[i] = (y + u.im) + ci
+                re[j] = (x + u.re) - cr
+                im[j] = (y + u.im) - ci
+                re[i + half] = (x - u.re) + dr
+                im[i + half] = (y - u.im) + di
+                re[j + half] = (x - u.re) - dr
+                im[j + half] = (y - u.im) - di
+            } else {
+                re[i] = x + u.re
+                im[i] = y + u.im
+                re[i + half] = x - u.re
+                im[i + half] = y - u.im
+            }
+        }
+        base += step
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wide_stage(mut re: [f32], mut im: [f32], n: u64, rotations: [f32], width: u64, fused: bool) {
+    let half = width / 2
+    let step = if fused { 2 * width } else { width }
+    let w = rotations[(width - 8)..(2 * step - 8)]
+    let lanes = 8u64
+    let base = 0u64
+    while base < n {
+        for chunk in 0..(half / lanes) {
+            let t = chunk * lanes
+            let i = base + t
+            let x = std.simd.f32x8.load_slice(re, i)
+            let y = std.simd.f32x8.load_slice(im, i)
+            let (u, v) = rotate_wide(std.simd.f32x8.load_slice(re, i + half), std.simd.f32x8.load_slice(im, i + half), w, t, half)
+            if fused {
+                let j = i + width
+                let (ar, ai) = rotate_wide(std.simd.f32x8.load_slice(re, j), std.simd.f32x8.load_slice(im, j), w, t + width, width)
+                let (br, bi) = rotate_wide(std.simd.f32x8.load_slice(re, j + half), std.simd.f32x8.load_slice(im, j + half), w, t + width + half, width)
+                let c = ar + br
+                let d = ai + bi
+                let e = ai - bi
+                let f = br - ar
+                write_wide(mut re, mut im, i, (x + u) + c, (y + v) + d)
+                write_wide(mut re, mut im, j, (x + u) - c, (y + v) - d)
+                write_wide(mut re, mut im, i + half, (x - u) + e, (y - v) + f)
+                write_wide(mut re, mut im, j + half, (x - u) - e, (y - v) - f)
+            } else {
+                write_wide(mut re, mut im, i, x + u, y + v)
+                write_wide(mut re, mut im, i + half, x - u, y - v)
+            }
+        }
+        base += step
+    }
+}
+
+// The packed radix-5 pass uses the same wide stores as the power-of-two
+// stages and the same planar rotation loads.
+@inline(always)
+@overflow(wrap)
+priv fn packed_leg(re: [f32], im: [f32], i: u64, table: [f32], t: u64, p: u64, k: u64) -> (simd<f32, 8>, simd<f32, 8>) {
+    // All chunks in a leg share these four bounds. Only k varies.
+    let u = t + table.len() / 2
+    let x = std.simd.f32x8.load_slice(re[i..(i + p)], k)
+    let y = std.simd.f32x8.load_slice(im[i..(i + p)], k)
+    let wr = std.simd.f32x8.load_slice(table[t..(t + p)], k)
+    let wi = std.simd.f32x8.load_slice(table[u..(u + p)], k)
+    (std.simd.f32x8.fma(x, wr, std.simd.f32x8.neg(y * wi)), std.simd.f32x8.fma(x, wi, y * wr))
+}
+
+@overflow(wrap)
+priv fn wide_five(re: [f32], im: [f32], mut r: [f32], mut s: [f32], table: [f32], p: u64) {
+    let n = table.len() / 2
+    let stride = n / 5
+    let lanes = 8u64
+    for g in 0..(stride / p) {
+        for chunk in 0..(p / lanes) {
+            let k = chunk * lanes
+            let i = g * p
+            let j = g * p * 5 + k
+            let x = std.simd.f32x8.load_slice(re[i..(i + p)], k)
+            let y = std.simd.f32x8.load_slice(im[i..(i + p)], k)
+            let (br, bi) = packed_leg(re, im, i + stride, table, p, p, k)
+            let (er, ei) = packed_leg(re, im, i + 4 * stride, table, 4 * p, p, k)
+            let (cr, ci) = packed_leg(re, im, i + 2 * stride, table, 2 * p, p, k)
+            let (dr, di) = packed_leg(re, im, i + 3 * stride, table, 3 * p, p, k)
+            write_wide(mut r, mut s, j, x + (br + er) + (cr + dr), y + (bi + ei) + (ci + di))
+            for bin in 1..3 {
+                let ur = std.simd.f32x8.splat(table[bin])
+                let ui = std.simd.f32x8.splat(table[n + bin])
+                let vr = std.simd.f32x8.splat(table[bin + 1])
+                let vi = std.simd.f32x8.splat(table[n + bin + 1])
+                let xr = std.simd.f32x8.fma(cr + dr, vr, std.simd.f32x8.fma(br + er, ur, x))
+                let yi = std.simd.f32x8.fma(ci + di, vr, std.simd.f32x8.fma(bi + ei, ur, y))
+                let sr = std.simd.f32x8.fma(ci - di, vi, (bi - ei) * ui)
+                let si = std.simd.f32x8.fma(cr - dr, vi, (br - er) * ui)
+                write_wide(mut r, mut s, j + bin * p, xr - sr, yi + si)
+                write_wide(mut r, mut s, j + (5 - bin) * p, xr + sr, yi - si)
+            }
+        }
+    }
+}

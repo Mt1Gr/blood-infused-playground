@@ -1,0 +1,213 @@
+namespace bloodfft
+
+@inline(always)
+priv fn rotate_four(x: simd<f32, 4>, y: simd<f32, 4>, wr: simd<f32, 4>, wi: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+    (std.simd.f32x4.fma(x, wr, std.simd.f32x4.neg(y * wi)), std.simd.f32x4.fma(x, wi, y * wr))
+}
+
+// Packed passes read consecutive rotations; other passes use root strides.
+@inline(always)
+@overflow(wrap)
+priv fn vector_leg(re: [f32], im: [f32], i: u64, table: Vec<Complex>, rotations: [f32], k: u64, groups: u64, packed_width: u64, leg: u64) -> (simd<f32, 4>, simd<f32, 4>) {
+    let x = std.simd.f32x4.load_slice(re, i)
+    let y = std.simd.f32x4.load_slice(im, i)
+    if packed_width != 0 {
+        let t = packed_width * leg + k
+        let wr = std.simd.f32x4.load_slice(rotations, t)
+        let wi = std.simd.f32x4.load_slice(rotations, t + rotations.len() / 2)
+        return rotate_four(x, y, wr, wi)
+    }
+    let step = leg * groups
+    let t = k * step
+    let w0 = table[t]
+    let w1 = table[t + step]
+    let w2 = table[t + 2 * step]
+    let w3 = table[t + 3 * step]
+    let wr = std.simd.f32x4.from_array([w0.re, w1.re, w2.re, w3.re])
+    let wi = std.simd.f32x4.from_array([w0.im, w1.im, w2.im, w3.im])
+    rotate_four(x, y, wr, wi)
+}
+
+@inline(always)
+priv fn store_bins(mut re: [f32], mut im: [f32], i: u64, x: simd<f32, 4>, y: simd<f32, 4>) {
+    std.simd.f32x4.store_slice(x, mut re, i)
+    std.simd.f32x4.store_slice(y, mut im, i)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vector_pass(re: [f32], im: [f32], mut r: [f32], mut s: [f32], table: Vec<Complex>, rotations: [f32], p: u64, radix: u64, packed: bool) {
+    let n = if packed { rotations.len() / 2 } else { table.len() }
+    let groups = n / (p * radix)
+    let stride = groups * p
+    let width = if packed { p } else { 0u64 }
+    let h = std.simd.f32x4.splat(if packed { -rotations[n] } else { -table[stride].im })
+    let half = std.simd.f32x4.splat(0.5)
+    for g in 0..groups {
+        let k = 0u64
+        while k < p {
+            if !packed && k + 4 > p { k = p - 4 }
+            let i = g * p + k
+            let j = g * p * radix + k
+            let x = std.simd.f32x4.load_slice(re, i)
+            let y = std.simd.f32x4.load_slice(im, i)
+            let (br, bi) = vector_leg(re, im, i + stride, table, rotations, k, groups, width, 1)
+            if radix == 2 {
+                store_bins(mut r, mut s, j, x + br, y + bi)
+                store_bins(mut r, mut s, j + p, x - br, y - bi)
+            } else {
+                let (cr, ci) = vector_leg(re, im, i + 2 * stride, table, rotations, k, groups, width, 2)
+                if radix == 3 {
+                    let xr = x - half * (br + cr)
+                    let yi = y - half * (bi + ci)
+                    let dr = h * (br - cr)
+                    let di = h * (bi - ci)
+                    store_bins(mut r, mut s, j, x + (br + cr), y + (bi + ci))
+                    store_bins(mut r, mut s, j + p, xr + di, yi - dr)
+                    store_bins(mut r, mut s, j + 2 * p, xr - di, yi + dr)
+                } else {
+                    let (dr, di) = vector_leg(re, im, i + 3 * stride, table, rotations, k, groups, width, 3)
+                    if radix == 4 {
+                        store_bins(mut r, mut s, j, (x + cr) + (br + dr), (y + ci) + (bi + di))
+                        store_bins(mut r, mut s, j + p, (x - cr) + (bi - di), (y - ci) - (br - dr))
+                        store_bins(mut r, mut s, j + 2 * p, (x + cr) - (br + dr), (y + ci) - (bi + di))
+                        store_bins(mut r, mut s, j + 3 * p, (x - cr) - (bi - di), (y - ci) + (br - dr))
+                    } else {
+                        let (er, ei) = vector_leg(re, im, i + 4 * stride, table, rotations, k, groups, width, 4)
+                        store_bins(mut r, mut s, j, x + (br + er) + (cr + dr), y + (bi + ei) + (ci + di))
+                        for bin in 1..3 {
+                            let u = if packed { Complex { re: rotations[bin], im: rotations[n + bin] } } else { table[bin * stride] }
+                            let v = if packed { Complex { re: rotations[bin + 1], im: rotations[n + bin + 1] } } else { table[2 * bin * stride] }
+                            let ur = std.simd.f32x4.splat(u.re)
+                            let ui = std.simd.f32x4.splat(u.im)
+                            let vr = std.simd.f32x4.splat(v.re)
+                            let vi = std.simd.f32x4.splat(v.im)
+                            let xr = std.simd.f32x4.fma(cr + dr, vr, std.simd.f32x4.fma(br + er, ur, x))
+                            let yi = std.simd.f32x4.fma(ci + di, vr, std.simd.f32x4.fma(bi + ei, ur, y))
+                            let sr = std.simd.f32x4.fma(ci - di, vi, (bi - ei) * ui)
+                            let si = std.simd.f32x4.fma(cr - dr, vi, (br - er) * ui)
+                            store_bins(mut r, mut s, j + bin * p, xr - sr, yi + si)
+                            store_bins(mut r, mut s, j + (5 - bin) * p, xr + sr, yi - si)
+                        }
+                    }
+                }
+            }
+            k += 4u64
+        }
+    }
+}
+
+// The odd-radix pass pairs opposite legs before projecting each pair
+// onto the positive and negative frequency bins. Keep scalar sum order.
+@inline(always)
+@overflow(wrap)
+priv fn vector_pairs(re: [f32], im: [f32], mut r: [f32], mut s: [f32], table: Vec<Complex>, p: u64, radix: u64) {
+    let groups = table.len() / (p * radix)
+    let stride = groups * p
+    let pairs = radix / 2
+    let zero = std.simd.f32x4.splat(0.0)
+    for g in 0..groups {
+        let k = 0u64
+        while k < p {
+            if k + 4 > p { k = p - 4 }
+            let i = g * p + k
+            let j = g * p * radix + k
+            let x = std.simd.f32x4.load_slice(re, i)
+            let y = std.simd.f32x4.load_slice(im, i)
+            let sums_r: [simd<f32, 4>; 8] = [zero; 8]
+            let sums_i: [simd<f32, 4>; 8] = [zero; 8]
+            let diffs_r: [simd<f32, 4>; 8] = [zero; 8]
+            let diffs_i: [simd<f32, 4>; 8] = [zero; 8]
+            let dc_r = x
+            let dc_i = y
+            for t in 0..pairs {
+                let a = t + 1
+                let b = radix - a
+                let (ar, ai) = vector_leg(re, im, i + a * stride, table, [], k, groups, 0, a)
+                let (br, bi) = vector_leg(re, im, i + b * stride, table, [], k, groups, 0, b)
+                sums_r[t] = ar + br
+                sums_i[t] = ai + bi
+                diffs_r[t] = ar - br
+                diffs_i[t] = ai - bi
+                dc_r += sums_r[t]
+                dc_i += sums_i[t]
+            }
+            store_bins(mut r, mut s, j, dc_r, dc_i)
+            for bin in 1..(pairs + 1) {
+                let cr = x
+                let ci = y
+                let sr = zero
+                let si = zero
+                for t in 0..pairs {
+                    let w = table[((t + 1) * bin % radix) * stride]
+                    let wr = std.simd.f32x4.splat(w.re)
+                    let wi = std.simd.f32x4.splat(w.im)
+                    cr = std.simd.f32x4.fma(sums_r[t], wr, cr)
+                    ci = std.simd.f32x4.fma(sums_i[t], wr, ci)
+                    sr = std.simd.f32x4.fma(std.simd.f32x4.neg(diffs_i[t]), wi, sr)
+                    si = std.simd.f32x4.fma(diffs_r[t], wi, si)
+                }
+                store_bins(mut r, mut s, j + bin * p, cr + sr, ci + si)
+                store_bins(mut r, mut s, j + (radix - bin) * p, cr - sr, ci - si)
+            }
+            k += 4
+        }
+    }
+}
+
+// Two Stockham levels in a single destination: each group contains
+// three radix-2 or radix-4 butterflies followed by radix-3 columns.
+@inline(always)
+@overflow(wrap)
+priv fn fused_three(re: [f32], im: [f32], mut r: [f32], mut s: [f32], rotations: [f32], p: u64, radix: u64) {
+    let width = p * radix
+    let n = rotations.len() / 2
+    let groups = n / (3 * width)
+    let stride = groups * p
+    let h = std.simd.f32x4.splat(-rotations[n])
+    let half = std.simd.f32x4.splat(0.5)
+    for g in 0..groups {
+        let k = 0u64
+        while k < p {
+            let base = g * 3 * width + k
+            // Keep the three rows of four-lane butterflies together so the
+            // second pass can consume them without reloading the destination.
+            let row = 4 * radix
+            let a: [f32; 48] = [0.0; 48]
+            let b: [f32; 48] = [0.0; 48]
+            for leg in 0..3 {
+                let i = g * p + k + leg * stride
+                let j = leg * row
+                let x = std.simd.f32x4.load_slice(re, i)
+                let y = std.simd.f32x4.load_slice(im, i)
+                let (br, bi) = vector_leg(re, im, i + 3 * stride, [], rotations, k, groups, p, 1)
+                if radix == 2 {
+                    store_bins(mut a, mut b, j, x + br, y + bi)
+                    store_bins(mut a, mut b, j + 4, x - br, y - bi)
+                } else {
+                    let (cr, ci) = vector_leg(re, im, i + 6 * stride, [], rotations, k, groups, p, 2)
+                    let (dr, di) = vector_leg(re, im, i + 9 * stride, [], rotations, k, groups, p, 3)
+                    store_bins(mut a, mut b, j, (x + cr) + (br + dr), (y + ci) + (bi + di))
+                    store_bins(mut a, mut b, j + 4, (x - cr) + (bi - di), (y - ci) - (br - dr))
+                    store_bins(mut a, mut b, j + 8, (x + cr) - (br + dr), (y + ci) - (bi + di))
+                    store_bins(mut a, mut b, j + 12, (x - cr) - (bi - di), (y - ci) + (br - dr))
+                }
+            }
+            for bin in 0..radix {
+                let j = base + bin * p
+                let x = std.simd.f32x4.load_slice(a, bin * 4)
+                let y = std.simd.f32x4.load_slice(b, bin * 4)
+                let (br, bi) = vector_leg(a, b, bin * 4 + row, [], rotations, k + bin * p, groups, width, 1)
+                let (cr, ci) = vector_leg(a, b, bin * 4 + 2 * row, [], rotations, k + bin * p, groups, width, 2)
+                let xr = x - half * (br + cr)
+                let yi = y - half * (bi + ci)
+                let dr = h * (br - cr)
+                let di = h * (bi - ci)
+                store_bins(mut r, mut s, j, x + (br + cr), y + (bi + ci))
+                store_bins(mut r, mut s, j + width, xr + di, yi - dr)
+                store_bins(mut r, mut s, j + 2 * width, xr - di, yi + dr)
+            }
+            k += 4u64
+        }
+    }
+}

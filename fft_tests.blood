@@ -1,0 +1,326 @@
+namespace bloodfft
+
+// Sum the definition directly in double precision, independent of the plan.
+priv fn dft_bin(re: Vec<f32>, im: Vec<f32>, k: u64, inverse: bool) -> (f64, f64) {
+    let sign: f64 = if inverse { 1.0 } else { -1.0 }
+    let r: f64 = 0.0
+    let s: f64 = 0.0
+    for j in 0..re.len() {
+        let angle = sign * 2.0 * std.f64.PI * (j * k).to_f64() / re.len().to_f64()
+        let (sin, cos) = angle.sin_cos()
+        r += re[j].to_f64() * cos - im[j].to_f64() * sin
+        s += re[j].to_f64() * sin + im[j].to_f64() * cos
+    }
+    (r, s)
+}
+
+test "forward and inverse match the direct DFT at every bin" (seed: u64) {
+    let state = seed % 65537
+    for n in 1u64..65 {
+        let plan = Plan.new(n)?
+        let work = plan.workspace()
+        let re: Vec<f32> = []
+        let im: Vec<f32> = []
+        for i in 0..n {
+            state = (state * 75 + 17) % 65537
+            re.push(state.to_f32() / 32768.0 - 1.0)
+            state = (state * 75 + 17) % 65537
+            im.push(state.to_f32() / 32768.0 - 1.0)
+        }
+        for inverse in [false, true] {
+            let r = re.clone()
+            let s = im.clone()
+            if inverse {
+                plan.inverse(mut r, mut s, mut work)?
+            } else {
+                plan.forward(mut r, mut s, mut work)?
+            }
+            for k in 0..n {
+                let (x, y) = dft_bin(re, im, k, inverse)
+                let error = std.f64.hypot(r[k].to_f64() - x, s[k].to_f64() - y)
+                assert error < 1.0e-5 + 2.0e-6 * std.f64.hypot(x, y)
+            }
+        }
+    }
+}
+
+// Test the public allocation contract without disabling inlining in the library.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn round_trip(plan: Plan, mut re: Vec<f32>, mut im: Vec<f32>, mut work: Workspace) fails { TransformError } {
+    plan.forward(mut re, mut im, mut work)?
+    plan.inverse(mut re, mut im, mut work)?
+}
+
+test "both directions reuse storage without allocations or buffer copies" {
+    for n in [256u64, 480u64, 1201u64] {
+        let plan = Plan.new(n)?
+        let work = plan.workspace()
+        let re: Vec<f32> = Vec.filled(n, 0.25)
+        let im: Vec<f32> = Vec.filled(n, -0.5)
+        round_trip(plan, mut re, mut im, mut work)?
+        assert (re[0] - 0.25 * n.to_f32()).abs() < 0.002
+        assert (im[n - 1] + 0.5 * n.to_f32()).abs() < 0.002
+    }
+}
+
+// Each pass returns its result to the original buffers, including after the
+// destructive calls. Reversing direction then gives three unscaled round trips.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_modes(p: Plan, dir: Direction, mut work: Workspace,
+                     mut r: Vec<f32>, mut s: Vec<f32>, mut x: Vec<f32>, mut y: Vec<f32>,
+                     mut data: Vec<Complex>, mut out: Vec<Complex>) fails { TransformError } {
+    p.batch(dir, mut r, mut s, mut work)?
+    p.process_into(dir, r, s, mut x, mut y, mut work)?
+    p.process_destructive(dir, mut x, mut y, mut r, mut s, mut work)?
+    p.interleaved(dir, mut data, mut work)?
+    p.interleaved_into(dir, data, mut out, mut work)?
+    p.interleaved_destructive(dir, mut out, mut data, mut work)?
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_modes_64(p: Plan64, dir: Direction, mut work: Workspace64,
+                        mut r: Vec<f64>, mut s: Vec<f64>, mut x: Vec<f64>, mut y: Vec<f64>,
+                        mut data: Vec<Complex64>, mut out: Vec<Complex64>) fails { TransformError } {
+    p.batch(dir, mut r, mut s, mut work)?
+    p.process_into(dir, r, s, mut x, mut y, mut work)?
+    p.process_destructive(dir, mut x, mut y, mut r, mut s, mut work)?
+    p.interleaved(dir, mut data, mut work)?
+    p.interleaved_into(dir, data, mut out, mut work)?
+    p.interleaved_destructive(dir, mut out, mut data, mut work)?
+}
+
+test "strict backends reuse oversized scratch without allocations or copies in all six modes" {
+    let space = Scratch { kernel: 4097, inner: 4097, adapter: 4097 }
+    let work = Workspace.new(space)
+    let work64 = Workspace64.new(space)
+    for vector in [false, true] {
+        if vector && native_backend() == .Scalar { continue }
+        // Rader dirties all three regions before radix-2, packed and indexed
+        // mixed passes, prime bases 17/31/41, and Bluestein reuse them.
+        for n in [1201u64, 256, 1024, 480, 1200, 77, 289, 1023, 1025, 1054, 47] {
+            let p = if vector { Plan.simd(n)? } else { Plan.scalar(n)? }
+            let q = if vector { Plan64.simd(n)? } else { Plan64.scalar(n)? }
+            let r = Vec.filled<f32>(2 * n, 0.0)
+            let s = r.clone()
+            let x = r.clone()
+            let y = r.clone()
+            let data = Vec.filled(2 * n, Complex { re: 0.0, im: 0.0 })
+            let out = data.clone()
+            let a = Vec.filled<f64>(2 * n, 0.0)
+            let b = a.clone()
+            let u = a.clone()
+            let v = a.clone()
+            let packed = Vec.filled(2 * n, Complex64 { re: 0.0, im: 0.0 })
+            let dest = packed.clone()
+            r[1] = 1.0; s[n + 3] = -0.5
+            data[1].re = 1.0; data[n + 3].im = -0.5
+            a[1] = 1.0; b[n + 3] = -0.5
+            packed[1].re = 1.0; packed[n + 3].im = -0.5
+            for dir in [Direction.Forward, Direction.Inverse] {
+                budget_modes(p, dir, mut work, mut r, mut s, mut x, mut y, mut data, mut out)?
+                budget_modes_64(q, dir, mut work64, mut a, mut b, mut u, mut v, mut packed, mut dest)?
+            }
+            let scale = (n * n * n).to_f64()
+            for i in 0..2 * n {
+                let re: f64 = if i == 1 { 1.0 } else { 0.0 }
+                let im: f64 = if i == n + 3 { -0.5 } else { 0.0 }
+                assert (r[i].to_f64() / scale - re).abs() < 1.0e-5 && (s[i].to_f64() / scale - im).abs() < 1.0e-5
+                assert (a[i] / scale - re).abs() < 1.0e-13 && (b[i] / scale - im).abs() < 1.0e-13
+                assert data[i] == Complex { re: r[i], im: s[i] }
+                assert packed[i] == Complex64 { re: a[i], im: b[i] }
+            }
+        }
+    }
+}
+
+test "shifted complex impulse and round trip reuse a larger dirty workspace" {
+    let sizes = [1201u64, 480u64, 1023u64, 1024u64, 1025u64, 1200u64]
+    let space = Scratch { kernel: 0, inner: 0, adapter: 0 }
+    for n in sizes {
+        let plan = Plan.new(n)?
+        space = space.merge(plan.scratch(.Split, .InPlace))
+    }
+    let work = Workspace.new(space)
+    for n in sizes {
+        let plan = Plan.new(n)?
+        let re: Vec<f32> = Vec.filled(n, 0.0)
+        let im: Vec<f32> = Vec.filled(n, 0.0)
+        re[1] = 1.0
+        im[1] = 0.5
+        plan.forward(mut re, mut im, mut work)?
+        for k in 0..n {
+            let (s, c) = (2.0 * std.f64.PI * k.to_f64() / n.to_f64()).sin_cos()
+            assert (re[k].to_f64() - (c + 0.5 * s)).abs() < 3.0e-6
+            assert (im[k].to_f64() - (0.5 * c - s)).abs() < 3.0e-6
+        }
+        plan.inverse(mut re, mut im, mut work)?
+        for k in 0..n {
+            let expected = if k == 1 { n.to_f32() } else { 0.0 }
+            assert (re[k] - expected).abs() < 0.002
+            assert (im[k] - 0.5 * expected).abs() < 0.002
+        }
+    }
+}
+
+test "invalid plans and execution sizes fail before changing samples" {
+    let zero = try { let _ = Plan.new(0)?; false } catch { PlanError.ZeroLength => true, _ => ? }
+    assert zero
+    let huge = try { let _ = Plan.new(std.u64.MAX)?; false } catch { PlanError.TooLarge { .. } => true, _ => ? }
+    assert huge
+    let plan = Plan.new(3)?
+    let small = Plan.new(2)?
+    let work = small.workspace()
+    let re: Vec<f32> = [1.0, -2.0, 3.0]
+    let im: Vec<f32> = [4.0, 5.0, -6.0]
+    let short = try {
+        plan.inverse(mut re, mut im, mut work)?
+        false
+    } catch {
+        TransformError.WorkspaceTooSmall { required, available } => required == 3 && available == 0,
+        _ => ?
+    }
+    assert short
+    assert re == [1.0, -2.0, 3.0] && im == [4.0, 5.0, -6.0]
+    let _ = im.pop()?
+    let mismatch = try {
+        small.forward(mut re, mut im, mut work)?
+        false
+    } catch {
+        TransformError.BufferLength { expected, real, imaginary } => expected == 2 && real == 3 && imaginary == 2,
+        _ => ?
+    }
+    assert mismatch
+    assert re == [1.0, -2.0, 3.0] && im == [4.0, 5.0]
+}
+
+test "direct plans match asymmetric complex DFTs, including nonbinary convolutions" {
+    for p in [Plan.radix2(16)?, Plan.radix3(27)?, Plan.radix4(64)?, Plan.butterfly(7)?,
+              Plan.mixed_radix(6, 17)?, Plan.good_thomas(8, 15)?, Plan.good_thomas(9, 4)?,
+              Plan.rader(2)?, Plan.rader(47)?, Plan.bluestein(13, 25)?, Plan.bluestein(17, 36)?] {
+        let re: Vec<f32> = []
+        let im: Vec<f32> = []
+        for i in 0..p.len() {
+            re.push((i * 13 % 29).to_f32() / 16.0 - 0.75)
+            im.push((i * 5 % 11).to_f32() / 8.0 - 0.5)
+        }
+        let work = p.workspace()
+        let r = re.clone()
+        let s = im.clone()
+        for dir in [Direction.Forward, Direction.Inverse] {
+            p.process_into(dir, re, im, mut r, mut s, mut work)?
+            for k in 0..p.len() {
+                let (x, y) = dft_bin(re, im, k, dir == .Inverse)
+                assert std.f64.hypot(r[k].to_f64() - x, s[k].to_f64() - y) < 2.0e-5
+            }
+        }
+    }
+}
+
+test "invalid direct plans never silently substitute another algorithm" {
+    let radix = try { let _ = Plan.radix4(8)?; false } catch { PlanError.InvalidFactors => true, _ => ? }
+    let factors_bad = try { let _ = Plan.good_thomas(6, 9)?; false } catch { PlanError.InvalidFactors => true, _ => ? }
+    let composite = try { let _ = Plan.rader(49)?; false } catch { PlanError.NotPrime => true, _ => ? }
+    let padding = try { let _ = Plan.bluestein(13, 24)?; false } catch { PlanError.InvalidFactors => true, _ => ? }
+    let overflow = try { let _ = Plan.mixed_radix(1u64 << 40, 1u64 << 40)?; false } catch { PlanError.TooLarge { .. } => true, _ => ? }
+    assert radix && factors_bad && composite && padding && overflow
+}
+
+test "cached plans borrow coefficients and report only active backends" {
+    let cache = Planner.scalar()
+    for n in [64u64, 37u64, 64u64] {
+        let p = cache.plan(n)?
+        assert p.backend() == .Scalar && p.len() == n
+        let work = p.workspace()
+        let r = Vec.filled<f32>(n, 0.0)
+        let s = Vec.filled<f32>(n, 0.0)
+        r[1] = 1.0
+        round_trip(p, mut r, mut s, mut work)?
+        assert (r[1] - n.to_f32()).abs() < 1.0e-4
+    }
+    assert cache.len() == 2
+    cache.clear()
+    assert cache.len() == 0
+    let unsupported = try {
+        let x86 = Planner.x86()?
+        let accelerated = x86.plan(64)?
+        assert accelerated.backend() == .X86
+        let _ = x86.plan(3)?
+        false
+    } catch { PlanError.UnsupportedBackend => true, _ => ? }
+    assert unsupported
+}
+
+test "strict plans never substitute the other backend" {
+    assert Plan.new(3)?.backend() == .Scalar
+    let rejected = try { let _ = Plan.simd(3)?; false } catch { PlanError.UnsupportedBackend => true, _ => ? }
+    assert rejected
+    if native_backend() == .Scalar { return }
+    let cache = Planner.simd()?
+    let unsupported = try { let _ = cache.plan(3)?; false } catch { PlanError.UnsupportedBackend => true, _ => ? }
+    assert unsupported && cache.len() == 0
+    for n in [8u64, 62, 82, 480, 1023, 1025, 1201, 1054] {
+        assert Plan.scalar(n)?.backend() == .Scalar
+        assert Plan64.scalar(n)?.backend() == .Scalar
+        assert Plan.simd(n)?.backend() == native_backend()
+        assert Plan64.simd(n)?.backend() == native_backend()
+        assert cache.plan(n)?.backend() == native_backend()
+    }
+}
+
+test "inverse layouts agree on zero signs and cancellation" {
+    let work = Plan.new(1025)?.buffered_workspace()
+    let cache = Planner.scalar()
+    for n in [4u64, 16, 24, 32, 48, 64, 120, 128, 240, 256, 372, 492, 512, 1024] {
+        let plan = Plan.new(n)?
+        let scalar = cache.plan(n)?
+        for value in [0.0f32, 0.25f32] {
+            let re = Vec.filled(n, value)
+            let im = Vec.filled(n, value)
+            let data = Vec.filled(n, Complex { re: value, im: value })
+            scalar.inverse(mut re, mut im, mut work)?
+            plan.interleaved(.Inverse, mut data, mut work)?
+            for i in 0..n {
+                assert re[i].to_bits() == data[i].re.to_bits()
+                assert im[i].to_bits() == data[i].im.to_bits()
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn packed_round_trip(p: Plan64, mut data: Vec<Complex64>, mut work: Workspace64) fails { TransformError } {
+    p.interleaved(.Forward, mut data, mut work)?
+    p.interleaved(.Inverse, mut data, mut work)?
+}
+
+test "f64 interleaved batches preserve low bits and reject partial blocks before writing" {
+    let cache = Planner64.new()
+    for n in [8u64, 21, 37, 47, 55, 65, 77, 128, 256, 512] {
+        let p = cache.plan(n)?
+        let work = p.buffered_workspace()
+        let data = Vec.filled(n * 2, Complex64 { re: 0.0, im: 0.0 })
+        data[1].re = 1.00000000001
+        data[n + 3].im = -0.12500000003
+        let original = data.clone()
+        packed_round_trip(p, mut data, mut work)?
+        for i in 0..data.len() {
+            assert (data[i].re / n.to_f64() - original[i].re).abs() < 1.0e-13
+            assert (data[i].im / n.to_f64() - original[i].im).abs() < 1.0e-13
+        }
+        let small = p.workspace()
+        let before = data.clone()
+        let short = try { p.interleaved(.Forward, mut data, mut small)?; false }
+            catch { TransformError.WorkspaceTooSmall { .. } => true, _ => ? }
+        assert short && data == before
+        let output = Vec.filled(data.len() - 1, Complex64 { re: 7.0, im: -9.0 })
+        let untouched = output.clone()
+        let mismatch = try { p.interleaved_into(.Inverse, data, mut output, mut work)?; false }
+            catch { TransformError.BufferLength { .. } => true, _ => ? }
+        assert mismatch && data == before && output == untouched
+        let _ = data.pop()?
+        let truncated = data.clone()
+        let partial = try { p.interleaved_into(.Inverse, data, mut output, mut work)?; false }
+            catch { TransformError.BufferLength { .. } => true, _ => ? }
+        assert partial && data == truncated && output == untouched
+    }
+}

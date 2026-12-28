@@ -1,0 +1,12 @@
+[package]
+name = "bloodfft-compare"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rustfft = { git = "https://github.com/ejmahler/RustFFT.git", rev = "02ef21d4cd6333e77b4e17957ac1695ffa80d119" }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

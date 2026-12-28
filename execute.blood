@@ -1,0 +1,265 @@
+namespace bloodfft
+
+priv struct Pair { re: Vec<f32>, im: Vec<f32> }
+pub struct Workspace { priv kernel: Pair, priv inner: Pair, priv adapter: Pair }
+
+priv fn pair(n: u64) -> Pair { Pair { re: Vec.filled(n, 0.0), im: Vec.filled(n, 0.0) } }
+
+pub fn Plan.scratch(p: Plan, layout: Layout, mode: Mode) -> Scratch {
+    let r = p.recipe
+    let kernel = if r.kind == .Radix2 { 0u64 } else { r.size }
+    let inner = if (r.kind == .Bluestein || r.kind == .Rader) && !r.stages.is_empty() { r.size } else { 0u64 }
+    let adapter = if layout == .Interleaved { r.n } else { 0u64 }
+    Scratch { kernel, inner, adapter }
+}
+
+pub fn Workspace.new(s: Scratch) -> Workspace {
+    Workspace { kernel: pair(s.kernel), inner: pair(s.inner), adapter: pair(s.adapter) }
+}
+
+pub fn Plan.workspace(p: Plan) -> Workspace { Workspace.new(p.scratch(.Split, .InPlace)) }
+pub fn Plan.buffered_workspace(p: Plan) -> Workspace { Workspace.new(p.scratch(.Interleaved, .InPlace)) }
+
+priv fn validate(p: Plan, layout: Layout, real: u64, imaginary: u64, work: Workspace) fails { TransformError } {
+    if real == 0 || real % p.len() != 0 || real != imaginary {
+        fail .BufferLength { expected: p.len(), real, imaginary }
+    }
+    let s = p.scratch(layout, .InPlace)
+    check_space(s.kernel, work.kernel.re.len())?
+    check_space(s.inner, work.inner.re.len())?
+    check_space(s.adapter, work.adapter.re.len())?
+}
+
+priv fn conjugate(mut im: [f32]) {
+    for i in 0..im.len() { im[i] = -im[i] }
+}
+
+priv fn execute(p: Plan, direction: Direction, mut re: [f32], mut im: [f32], mut kernel: Pair, mut inner: Pair) {
+    let n = p.len()
+    if direction == .Inverse { conjugate(mut im) }
+    match p.recipe.kind {
+        .Radix2 => radix2(mut re, mut im, n, p.table, p.rotations),
+        .Mixed => {
+            if p.recipe.a != 0 {
+                if prime_mixed(p, mut re, mut im, mut kernel.re, mut kernel.im) {
+                    for i in 0..n { re[i] = kernel.re[i]; im[i] = kernel.im[i] }
+                }
+            } else {
+                mixed(mut re, mut im, mut kernel.re, mut kernel.im, p.recipe.stages, p.table, p.rotations, pass_kind(p.recipe, p.backend))
+            }
+        },
+        .GoodThomas => good_thomas(mut re, mut im, mut kernel.re, mut kernel.im,
+            p.recipe.a, n / p.recipe.a, p.recipe.stages, p.recipe.right, p.table),
+        .Bluestein | .Rader => convolve(p, mut re, mut im, mut kernel, mut inner),
+    }
+    if direction == .Inverse { conjugate(mut im) }
+}
+
+pub fn Plan.forward(p: Plan, mut re: Vec<f32>, mut im: Vec<f32>, mut work: Workspace) fails { TransformError } {
+    exact(p.len(), re.len(), im.len())?
+    validate(p, .Split, re.len(), im.len(), work)?
+    execute(p, .Forward, mut re, mut im, mut work.kernel, mut work.inner)
+}
+
+pub fn Plan.inverse(p: Plan, mut re: Vec<f32>, mut im: Vec<f32>, mut work: Workspace) fails { TransformError } {
+    exact(p.len(), re.len(), im.len())?
+    validate(p, .Split, re.len(), im.len(), work)?
+    execute(p, .Inverse, mut re, mut im, mut work.kernel, mut work.inner)
+}
+
+pub fn Plan.batch(p: Plan, direction: Direction, mut re: Vec<f32>, mut im: Vec<f32>, mut work: Workspace) fails { TransformError } {
+    validate(p, .Split, re.len(), im.len(), work)?
+    let start = 0u64
+    while start < re.len() {
+        let end = start + p.len()
+        let r = re.slice_mut(start, end)
+        let s = im.slice_mut(start, end)
+        execute(p, direction, mut r, mut s, mut work.kernel, mut work.inner)
+        start = end
+    }
+}
+
+pub fn Plan.process_into(p: Plan, direction: Direction, re: Vec<f32>, im: Vec<f32>,
+                         mut out_re: Vec<f32>, mut out_im: Vec<f32>, mut work: Workspace) fails { TransformError } {
+    validate(p, .Split, re.len(), im.len(), work)?
+    exact(re.len(), out_re.len(), out_im.len())?
+    for i in 0..re.len() { out_re[i] = re[i]; out_im[i] = im[i] }
+    p.batch(direction, mut out_re, mut out_im, mut work)?
+}
+
+/// The caller relinquishes the input contents, but keeps both allocations.
+pub fn Plan.process_destructive(p: Plan, direction: Direction, mut re: Vec<f32>, mut im: Vec<f32>,
+                                mut out_re: Vec<f32>, mut out_im: Vec<f32>, mut work: Workspace) fails { TransformError } {
+    exact(re.len(), out_re.len(), out_im.len())?
+    p.batch(direction, mut re, mut im, mut work)?
+    std.mem.swap(mut re, mut out_re)
+    std.mem.swap(mut im, mut out_im)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_four(data: [Complex], re: [f32], im: [f32], i: u64, sign: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+    if data.is_empty() { return (std.simd.f32x4.load_slice(re, i), std.simd.f32x4.load_slice(im, i)) }
+    let a = data[i]
+    let b = data[i + 1]
+    let c = data[i + 2]
+    let d = data[i + 3]
+    (std.simd.f32x4.from_array([a.re, b.re, c.re, d.re]), sign * std.simd.f32x4.from_array([a.im, b.im, c.im, d.im]))
+}
+
+@inline(always)
+priv fn column(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>, lane: u64) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([std.simd.f32x4.lane(a, lane), std.simd.f32x4.lane(b, lane),
+        std.simd.f32x4.lane(c, lane), std.simd.f32x4.lane(d, lane)])
+}
+
+// Transpose four adjacent butterflies. In reversed order their low two
+// input bits select output quarters 0, 2, 1, 3. Carry once per tile.
+@inline(always)
+@overflow(wrap)
+priv fn first_tiles(data: [Complex], re: [f32], im: [f32], mut r: [f32], mut s: [f32], n: u64, sign: f32, reverse: bool) {
+    let stride = n / 4
+    let scale = std.simd.f32x4.splat(sign)
+    let block = 0u64
+    let i = 0u64
+    while i < stride {
+        let (a, ai) = read_four(data, re, im, i, scale)
+        let (b, bi) = read_four(data, re, im, i + stride, scale)
+        let (c, ci) = read_four(data, re, im, i + 2 * stride, scale)
+        let (d, di) = read_four(data, re, im, i + 3 * stride, scale)
+        let r0 = (a + c) + (b + d)
+        let r1 = (a - c) + (bi - di)
+        let r2 = (a + c) - (b + d)
+        let r3 = (a - c) - (bi - di)
+        let s0 = (ai + ci) + (bi + di)
+        let s1 = (ai - ci) - (b - d)
+        let s2 = (ai + ci) - (bi + di)
+        let s3 = (ai - ci) + (b - d)
+        let j = if reverse { block } else { 4 * i }
+        let j1 = j + (if reverse { 2 * stride } else { 4u64 })
+        let j2 = j + (if reverse { stride } else { 8u64 })
+        store_bins(mut r, mut s, j, column(r0, r1, r2, r3, 0), column(s0, s1, s2, s3, 0))
+        store_bins(mut r, mut s, j1, column(r0, r1, r2, r3, 1), column(s0, s1, s2, s3, 1))
+        store_bins(mut r, mut s, j2, column(r0, r1, r2, r3, 2), column(s0, s1, s2, s3, 2))
+        store_bins(mut r, mut s, j1 + j2 - j, column(r0, r1, r2, r3, 3), column(s0, s1, s2, s3, 3))
+        if reverse {
+            block = block ^ (stride - ((stride / 2) >> (i / 4 + 1).trailing_zeros()))
+        }
+        i += 4
+    }
+}
+
+// The first radix-4 pass has unit rotations. Read four interleaved legs
+// directly and write the first Stockham permutation into split storage.
+@overflow(wrap)
+priv fn unpack_four(data: [Complex], mut out: Pair, sign: f32, reverse: bool, vector: bool) {
+    if vector && data.len() % 16 == 0 {
+        first_tiles(data, [], [], mut out.re, mut out.im, data.len(), sign, reverse)
+        return
+    }
+    let stride = data.len() / 4
+    let block = 0u64
+    for i in 0..stride {
+        let a = data[i]
+        let b = data[i + stride]
+        let c = data[i + 2 * stride]
+        let d = data[i + 3 * stride]
+        // A radix-2 plan consumes bit-reversed groups of four. The two
+        // highest index bits are already handled by the butterfly below.
+        let j = 4 * (if reverse { block } else { i })
+        // Conjugate before arithmetic, as split execution does. Distributing
+        // the sign after a subtraction changes the sign of exact zeros.
+        let ai = sign * a.im
+        let bi = sign * b.im
+        let ci = sign * c.im
+        let di = sign * d.im
+        out.re[j] = (a.re + c.re) + (b.re + d.re)
+        out.im[j] = (ai + ci) + (bi + di)
+        out.re[j + 1] = (a.re - c.re) + (bi - di)
+        out.im[j + 1] = (ai - ci) - (b.re - d.re)
+        out.re[j + 2] = (a.re + c.re) - (b.re + d.re)
+        out.im[j + 2] = (ai + ci) - (bi + di)
+        out.re[j + 3] = (a.re - c.re) - (bi - di)
+        out.im[j + 3] = (ai - ci) + (b.re - d.re)
+        if reverse {
+            block = block ^ (stride - ((stride / 2) >> (i + 1).trailing_zeros()))
+        }
+    }
+}
+
+// Keep the transform out of the caller's interleaved batch loop for code size.
+@inline(never)
+priv fn transform_block(p: Plan, data: [Complex], mut work: Workspace, sign: f32) -> bool {
+    if p.algorithm() == .Radix2 && data.len() >= 4 {
+        unpack_four(data, mut work.adapter, sign, true, p.backend != .Scalar)
+        radix_stages(mut work.adapter.re, mut work.adapter.im, data.len(), p.table, p.rotations, 8)
+        return false
+    }
+    let stages = p.recipe.stages
+    let ordinary = p.algorithm() == .Mixed && p.recipe.a == 0
+    let first = ordinary && !stages.is_empty() && stages[0] == 4
+    if first {
+        unpack_four(data, mut work.adapter, sign, false, p.backend != .Scalar)
+    } else {
+        for i in 0..data.len() {
+            work.adapter.re[i] = data[i].re
+            work.adapter.im[i] = sign * data[i].im
+        }
+    }
+    if ordinary {
+        let start = if first { 1u64 } else { 0u64 }
+        let width = if first { 4u64 } else { 1u64 }
+        return passes(mut work.adapter.re, mut work.adapter.im, mut work.kernel.re, mut work.kernel.im,
+            stages[start..stages.len()], p.table, p.rotations, 1, width, false, pass_kind(p.recipe, p.backend))
+    }
+    if p.algorithm() == .Mixed {
+        return prime_mixed(p, mut work.adapter.re, mut work.adapter.im, mut work.kernel.re, mut work.kernel.im)
+    }
+    execute(p, .Forward, mut work.adapter.re, mut work.adapter.im, mut work.kernel, mut work.inner)
+    false
+}
+
+priv fn pack_block(mut output: [Complex], work: Workspace, in_kernel: bool, sign: f32) {
+    // Read the last pass where it landed instead of copying it back.
+    let src: view Pair = if in_kernel { work.kernel } else { work.adapter }
+    // A merged workspace may be larger than the current block. Bound both
+    // views once so the compiler can vectorize the interleaving stores.
+    let re = src.re[0..output.len()]
+    let im = src.im[0..output.len()]
+    for i in 0..output.len() { output[i] = Complex { re: re[i], im: sign * im[i] } }
+}
+
+pub fn Plan.interleaved(p: Plan, direction: Direction, mut data: Vec<Complex>, mut work: Workspace) fails { TransformError } {
+    validate(p, .Interleaved, data.len(), data.len(), work)?
+    let sign: f32 = if direction == .Inverse { -1.0 } else { 1.0 }
+    let start = 0u64
+    while start < data.len() {
+        let end = start + p.len()
+        let result = transform_block(p, data[start..end], mut work, sign)
+        let out = data.slice_mut(start, end)
+        pack_block(mut out, work, result, sign)
+        start = end
+    }
+}
+
+pub fn Plan.interleaved_into(p: Plan, direction: Direction, data: Vec<Complex>,
+                             mut output: Vec<Complex>, mut work: Workspace) fails { TransformError } {
+    validate(p, .Interleaved, data.len(), data.len(), work)?
+    exact(data.len(), output.len(), output.len())?
+    let sign: f32 = if direction == .Inverse { -1.0 } else { 1.0 }
+    let start = 0u64
+    while start < data.len() {
+        let end = start + p.len()
+        let result = transform_block(p, data[start..end], mut work, sign)
+        let out = output.slice_mut(start, end)
+        pack_block(mut out, work, result, sign)
+        start = end
+    }
+}
+
+pub fn Plan.interleaved_destructive(p: Plan, direction: Direction, mut data: Vec<Complex>,
+                                    mut output: Vec<Complex>, mut work: Workspace) fails { TransformError } {
+    exact(data.len(), output.len(), output.len())?
+    p.interleaved(direction, mut data, mut work)?
+    std.mem.swap(mut data, mut output)
+}

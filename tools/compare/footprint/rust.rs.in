@@ -1,0 +1,14 @@
+use rustfft::{num_complex::Complex32, PLANNER};
+
+fn main() {
+    let n: usize = std::env::args().nth(1).unwrap().parse().unwrap();
+    let mut planner = PLANNER::<f32>::new()REQUIRE;
+    let fft = planner.plan_fft_forward(n);
+    drop(planner);
+    let mut scratch = vec![Complex32::default(); fft.get_inplace_scratch_len()];
+    let mut data = vec![Complex32::default(); n];
+    data[1].re = 1.0;
+    fft.process_with_scratch(&mut data, &mut scratch);
+    let sum: f64 = data.iter().map(|z| z.norm_sqr() as f64).sum();
+    println!("{} {}", scratch.len() * 8, sum);
+}

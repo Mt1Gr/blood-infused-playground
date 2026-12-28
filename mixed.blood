@@ -1,0 +1,254 @@
+namespace bloodfft
+
+@inline(always)
+priv fn rotated_leg(re: [f32], im: [f32], i: u64, w: Complex) -> Complex {
+    Complex { re: std.f32.fma(re[i], w.re, -im[i] * w.im), im: std.f32.fma(re[i], w.im, im[i] * w.re) }
+}
+
+// Stockham combines radix blocks of p samples. Interleaved transforms
+// share a twiddle across each run of `lanes` adjacent samples.
+@inline(always)
+@overflow(wrap)
+priv fn butterfly_pass(re: [f32], im: [f32], mut out_re: [f32], mut out_im: [f32],
+              table: Vec<Complex>, n: u64, p: u64, radix: u64, lanes: u64) {
+    let width = p * radix
+    let groups = n / width
+    let stride = groups * p
+    let step = groups * lanes
+    for group in 0..groups {
+        let base = group * p
+        let dest = group * width
+        if radix >= 2 && radix <= 4 {
+            for bin in 0..(p / lanes) {
+                let phase = bin * step
+                for lane in 0..lanes {
+                    let offset = bin * lanes + lane
+                    let i = base + offset
+                    let j = dest + offset
+                    let x = re[i]
+                    let y = im[i]
+                    let b = if p == 1 { Complex { re: re[i + stride], im: im[i + stride] } } else { rotated_leg(re, im, i + stride, table[phase]) }
+                    if radix == 2 {
+                        out_re[j] = x + b.re
+                        out_im[j] = y + b.im
+                        out_re[j + p] = x - b.re
+                        out_im[j + p] = y - b.im
+                    } else {
+                        let c = if p == 1 { Complex { re: re[i + 2 * stride], im: im[i + 2 * stride] } } else { rotated_leg(re, im, i + 2 * stride, table[2 * phase]) }
+                        if radix == 3 {
+                            let h = -table[stride].im
+                            let sr = b.re + c.re
+                            let si = b.im + c.im
+                            let dr = h * (b.re - c.re)
+                            let di = h * (b.im - c.im)
+                            out_re[j] = x + sr
+                            out_im[j] = y + si
+                            out_re[j + p] = x - 0.5 * sr + di
+                            out_im[j + p] = y - 0.5 * si - dr
+                            out_re[j + 2 * p] = x - 0.5 * sr - di
+                            out_im[j + 2 * p] = y - 0.5 * si + dr
+                        } else {
+                            let d = if p == 1 { Complex { re: re[i + 3 * stride], im: im[i + 3 * stride] } } else { rotated_leg(re, im, i + 3 * stride, table[3 * phase]) }
+                            out_re[j] = (x + c.re) + (b.re + d.re)
+                            out_im[j] = (y + c.im) + (b.im + d.im)
+                            out_re[j + p] = (x - c.re) + (b.im - d.im)
+                            out_im[j + p] = (y - c.im) - (b.re - d.re)
+                            out_re[j + 2 * p] = (x + c.re) - (b.re + d.re)
+                            out_im[j + 2 * p] = (y + c.im) - (b.im + d.im)
+                            out_re[j + 3 * p] = (x - c.re) - (b.im - d.im)
+                            out_im[j + 3 * p] = (y - c.im) + (b.re - d.re)
+                        }
+                    }
+                }
+            }
+        } else if radix == 5 || radix == 7 || radix == 11 || radix == 13 || radix == 17 {
+            // Pair legs j and radix-j after rotation. Both output branches
+            // share the cosine sum and use opposite signs for the sine term.
+            let pairs = radix / 2
+            for offset in 0..p {
+                let phase = (offset / lanes) * step
+                let i = base + offset
+                let j = dest + offset
+                let zero = Complex { re: 0.0, im: 0.0 }
+                let sums: [Complex; 8] = [zero; 8]
+                let diffs: [Complex; 8] = [zero; 8]
+                let dc_r = re[i]
+                let dc_i = im[i]
+                for k in 0..pairs {
+                    let a = k + 1
+                    let b = radix - a
+                    let x = rotated_leg(re, im, i + a * stride, table[a * phase])
+                    let y = rotated_leg(re, im, i + b * stride, table[b * phase])
+                    sums[k] = Complex { re: x.re + y.re, im: x.im + y.im }
+                    diffs[k] = Complex { re: x.re - y.re, im: x.im - y.im }
+                    dc_r += sums[k].re
+                    dc_i += sums[k].im
+                }
+                out_re[j] = dc_r
+                out_im[j] = dc_i
+                for bin in 1..(pairs + 1) {
+                    let cr = re[i]
+                    let ci = im[i]
+                    let sr: f32 = 0.0
+                    let si: f32 = 0.0
+                    for k in 0..pairs {
+                        let w = table[((k + 1) * bin % radix) * stride]
+                        cr = std.f32.fma(sums[k].re, w.re, cr)
+                        ci = std.f32.fma(sums[k].im, w.re, ci)
+                        sr = std.f32.fma(-diffs[k].im, w.im, sr)
+                        si = std.f32.fma(diffs[k].re, w.im, si)
+                    }
+                    out_re[j + bin * p] = cr + sr
+                    out_im[j + bin * p] = ci + si
+                    out_re[j + (radix - bin) * p] = cr - sr
+                    out_im[j + (radix - bin) * p] = ci - si
+                }
+            }
+        } else {
+            // General radix: advance the exponent modulo n by addition,
+            // avoiding division and a potentially overflowing leg * phase.
+            for branch in 0..radix {
+                for bin in 0..(p / lanes) {
+                    let phase = branch * stride + bin * step
+                    for lane in 0..lanes {
+                        let offset = bin * lanes + lane
+                        let first = base + offset
+                        let sr = re[first]
+                        let si = im[first]
+                        let exponent = phase
+                        for leg in 1..radix {
+                            let v = rotated_leg(re, im, first + leg * stride, table[exponent])
+                            sr += v.re
+                            si += v.im
+                            exponent += phase
+                            if exponent >= table.len() { exponent -= table.len() }
+                        }
+                        let j = dest + branch * p + offset
+                        out_re[j] = sr
+                        out_im[j] = si
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Keep the common radix and lane count constant inside the hot loops.
+@inline(never)
+priv fn stage(re: [f32], im: [f32], mut r: [f32], mut s: [f32],
+              table: Vec<Complex>, rotations: [f32], p: u64, radix: u64, lanes: u64, kind: PassKind) {
+    if kind != .Scalar && vector_width(p, radix) {
+        if kind == .Packed {
+            if radix == 2 { vector_pass(re, im, mut r, mut s, table, rotations, p, 2, true) }
+            else if radix == 3 { vector_pass(re, im, mut r, mut s, table, rotations, p, 3, true) }
+            else if radix == 4 && p == 4 { vector_pass(re, im, mut r, mut s, table, rotations, 4, 4, true) }
+            else if radix == 4 { vector_pass(re, im, mut r, mut s, table, rotations, p, 4, true) }
+            else if p % 8 == 0 { wide_five(re, im, mut r, mut s, rotations, p) }
+            else { vector_pass(re, im, mut r, mut s, table, rotations, p, 5, true) }
+        } else if radix == 7 { vector_pairs(re, im, mut r, mut s, table, p, 7) }
+        else if radix == 11 { vector_pairs(re, im, mut r, mut s, table, p, 11) }
+        else if radix == 13 { vector_pairs(re, im, mut r, mut s, table, p, 13) }
+        else if radix == 17 { vector_pairs(re, im, mut r, mut s, table, p, 17) }
+        else { vector_pass(re, im, mut r, mut s, table, rotations, p, radix, false) }
+        return
+    }
+    let n = if kind == .Packed { rotations.len() / 2 } else { table.len() }
+    if lanes == 1 {
+        if radix == 4 && p == 1 { butterfly_pass(re, im, mut r, mut s, table, n, 1, 4, 1); return }
+        if radix == 4 && p == 4 { butterfly_pass(re, im, mut r, mut s, table, n, 4, 4, 1); return }
+        if radix == 2 { butterfly_pass(re, im, mut r, mut s, table, n, p, 2, 1); return }
+        if radix == 3 { butterfly_pass(re, im, mut r, mut s, table, n, p, 3, 1); return }
+        if radix == 4 { butterfly_pass(re, im, mut r, mut s, table, n, p, 4, 1); return }
+        if radix == 5 { butterfly_pass(re, im, mut r, mut s, table, n, p, 5, 1); return }
+        if radix == 11 { butterfly_pass(re, im, mut r, mut s, table, n, p, 11, 1); return }
+        if radix == 17 { butterfly_pass(re, im, mut r, mut s, table, n, p, 17, 1); return }
+    }
+    butterfly_pass(re, im, mut r, mut s, table, n, p, radix, lanes)
+}
+
+// Specialize each pair of radices once, regardless of which buffer owns
+// the intermediate result.
+@inline(never)
+priv fn fused_stage(re: [f32], im: [f32], mut r: [f32], mut s: [f32], rotations: [f32], p: u64, radix: u64) {
+    if radix == 2 && p == 16 { fused_three(re, im, mut r, mut s, rotations, 16, 2) }
+    else if radix == 2 { fused_three(re, im, mut r, mut s, rotations, p, 2) }
+    else if p == 4 { fused_three(re, im, mut r, mut s, rotations, 4, 4) }
+    else { fused_three(re, im, mut r, mut s, rotations, p, 4) }
+}
+
+priv fn passes(mut re: [f32], mut im: [f32], mut wr: [f32], mut wi: [f32], stages: [u64],
+               table: Vec<Complex>, rotations: [f32], lanes: u64, initial: u64, in_work: bool, kind: PassKind) -> bool {
+    let p = initial
+    let scratch = in_work
+    let index = 0u64
+    while index < stages.len() {
+        let radix = stages[index]
+        index += 1
+        if kind == .Packed && p >= 4 && (radix == 2 || radix == 4) && index < stages.len() && stages[index] == 3 {
+            if scratch {
+                fused_stage(wr, wi, mut re, mut im, rotations, p, radix)
+            } else {
+                fused_stage(re, im, mut wr, mut wi, rotations, p, radix)
+            }
+            index += 1
+            p *= 3
+        } else if scratch {
+            stage(wr, wi, mut re, mut im, table, rotations, p, radix, lanes, kind)
+        } else {
+            stage(re, im, mut wr, mut wi, table, rotations, p, radix, lanes, kind)
+        }
+        scratch = !scratch
+        p *= radix
+    }
+    scratch
+}
+
+priv fn mixed(mut re: [f32], mut im: [f32], mut wr: [f32], mut wi: [f32], stages: Vec<u64>, table: Vec<Complex>, rotations: [f32], kind: PassKind) {
+    let n = if kind == .Packed { rotations.len() / 2 } else { table.len() }
+    let tiled = kind == .Packed && n % 16 == 0
+    if tiled { first_tiles([], re, im, mut wr, mut wi, n, 1.0, false) }
+    let start = if tiled { 1u64 } else { 0u64 }
+    let width = if tiled { 4u64 } else { 1u64 }
+    if passes(mut re, mut im, mut wr, mut wi, stages[start..stages.len()], table, rotations, 1, width, tiled, kind) {
+        for i in 0..n {
+            re[i] = wr[i]
+            im[i] = wi[i]
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn good_thomas(mut re: [f32], mut im: [f32], mut wr: [f32], mut wi: [f32],
+                    a: u64, b: u64, left: Vec<u64>, right: Vec<u64>, table: Vec<Complex>) {
+    // Input index i*b + j*a (mod n) splits the DFT phase into i*k/a + j*k/b.
+    let n = table.len()
+    for i in 0..a {
+        let src = i * b
+        for j in 0..b {
+            wr[i * b + j] = re[src]
+            wi[i * b + j] = im[src]
+            src += a
+            if src >= n { src -= n }
+        }
+    }
+    // The first axis finishes in [j][k_a] order. Treat k_a as lanes
+    // for the second axis; no transpose or cross-axis twiddles needed.
+    let scratch = passes(mut re, mut im, mut wr, mut wi, left, table, [], 1, 1, true, .Scalar)
+    if !passes(mut re, mut im, mut wr, mut wi, right, table, [], a, a, scratch, .Scalar) {
+        for i in 0..n {
+            wr[i] = re[i]
+            wi[i] = im[i]
+        }
+    }
+    // Output k reads [k mod b][k mod a].
+    let row = 0u64
+    let col = 0u64
+    for k in 0..n {
+        re[k] = wr[row + col]
+        im[k] = wi[row + col]
+        row += a
+        col += 1
+        if row == n { row = 0 }
+        if col == a { col = 0 }
+    }
+}

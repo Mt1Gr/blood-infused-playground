@@ -1,0 +1,86 @@
+namespace bloodfft
+
+// Keep planning outside the execution timer. Zeros stay finite when the
+// unscaled transform is applied repeatedly to the same buffer.
+priv fn measure_kernel(mut b: std.perf.Bencher, plan: Plan) -> u64 {
+    try {
+        let n = plan.len()
+        let work = plan.workspace()
+        let re: Vec<f32> = Vec.filled(n, 0.0)
+        let im: Vec<f32> = Vec.filled(n, 0.0)
+        while b.step() {
+            plan.forward(mut re, mut im, mut work)?
+        }
+        re[0].to_bits().to_u64() + im[n - 1].to_bits().to_u64()
+    } catch { _ => { assert false; 0u64 } }
+}
+
+priv fn measure_scalar(mut b: std.perf.Bencher, n: u64) -> u64 {
+    try { measure_kernel(mut b, Plan.scalar(n)?) } catch { _ => { assert false; 0u64 } }
+}
+
+priv fn measure_simd(mut b: std.perf.Bencher, n: u64) -> u64 {
+    try { measure_kernel(mut b, Plan.simd(n)?) } catch { _ => { assert false; 0u64 } }
+}
+
+pub fn bench_rader_1201(mut b: std.perf.Bencher) -> u64 {
+    try { measure_kernel(mut b, Plan.rader(1201)?) } catch { _ => { assert false; 0u64 } }
+}
+
+pub fn bench_bluestein_1201(mut b: std.perf.Bencher) -> u64 {
+    try { measure_kernel(mut b, Plan.bluestein(1201, 4096)?) } catch { _ => { assert false; 0u64 } }
+}
+
+pub fn bench_cache_hit_1201(mut b: std.perf.Bencher) -> u64 {
+    try {
+        let cache = Planner.new()
+        let _ = cache.plan(1201)?
+        let size = 0u64
+        while b.step() {
+            let plan = cache.plan(1201u64.black_box())?
+            size = plan.len().black_box()
+        }
+        size
+    } catch { _ => { assert false; 0u64 } }
+}
+
+priv fn measure_plan(mut b: std.perf.Bencher, n: u64) -> u64 {
+    try {
+        let size = 0u64
+        while b.step() {
+            let plan = Plan.new(n.black_box())?
+            size = plan.len().black_box()
+        }
+        size
+    } catch { _ => { assert false; 0u64 } }
+}
+
+pub fn bench_plan_256(mut b: std.perf.Bencher) -> u64 { measure_plan(mut b, 256) }
+pub fn bench_plan_480(mut b: std.perf.Bencher) -> u64 { measure_plan(mut b, 480) }
+pub fn bench_plan_1023(mut b: std.perf.Bencher) -> u64 { measure_plan(mut b, 1023) }
+pub fn bench_plan_1024(mut b: std.perf.Bencher) -> u64 { measure_plan(mut b, 1024) }
+pub fn bench_plan_1025(mut b: std.perf.Bencher) -> u64 { measure_plan(mut b, 1025) }
+pub fn bench_plan_1200(mut b: std.perf.Bencher) -> u64 { measure_plan(mut b, 1200) }
+pub fn bench_plan_1201(mut b: std.perf.Bencher) -> u64 { measure_plan(mut b, 1201) }
+pub fn bench_plan_4096(mut b: std.perf.Bencher) -> u64 { measure_plan(mut b, 4096) }
+pub fn bench_plan_65536(mut b: std.perf.Bencher) -> u64 { measure_plan(mut b, 65536) }
+
+pub fn bench_scalar_256(mut b: std.perf.Bencher) -> u64 { measure_scalar(mut b, 256) }
+pub fn bench_scalar_480(mut b: std.perf.Bencher) -> u64 { measure_scalar(mut b, 480) }
+pub fn bench_scalar_1023(mut b: std.perf.Bencher) -> u64 { measure_scalar(mut b, 1023) }
+pub fn bench_scalar_1024(mut b: std.perf.Bencher) -> u64 { measure_scalar(mut b, 1024) }
+pub fn bench_scalar_1025(mut b: std.perf.Bencher) -> u64 { measure_scalar(mut b, 1025) }
+pub fn bench_scalar_1200(mut b: std.perf.Bencher) -> u64 { measure_scalar(mut b, 1200) }
+pub fn bench_scalar_1201(mut b: std.perf.Bencher) -> u64 { measure_scalar(mut b, 1201) }
+pub fn bench_scalar_4096(mut b: std.perf.Bencher) -> u64 { measure_scalar(mut b, 4096) }
+pub fn bench_scalar_65536(mut b: std.perf.Bencher) -> u64 { measure_scalar(mut b, 65536) }
+
+pub fn bench_simd_256(mut b: std.perf.Bencher) -> u64 { measure_simd(mut b, 256) }
+pub fn bench_simd_480(mut b: std.perf.Bencher) -> u64 { measure_simd(mut b, 480) }
+pub fn bench_simd_1023(mut b: std.perf.Bencher) -> u64 { measure_simd(mut b, 1023) }
+pub fn bench_simd_1024(mut b: std.perf.Bencher) -> u64 { measure_simd(mut b, 1024) }
+pub fn bench_simd_1025(mut b: std.perf.Bencher) -> u64 { measure_simd(mut b, 1025) }
+pub fn bench_simd_1200(mut b: std.perf.Bencher) -> u64 { measure_simd(mut b, 1200) }
+pub fn bench_simd_1201(mut b: std.perf.Bencher) -> u64 { measure_simd(mut b, 1201) }
+pub fn bench_simd_4096(mut b: std.perf.Bencher) -> u64 { measure_simd(mut b, 4096) }
+pub fn bench_simd_65536(mut b: std.perf.Bencher) -> u64 { measure_simd(mut b, 65536) }

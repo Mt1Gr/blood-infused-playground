@@ -1,0 +1,213 @@
+namespace bloodfft
+
+@derive(Copy, Show)
+pub enum PlanError { ZeroLength, TooLarge { n: u64 }, InvalidFactors, NotPrime, UnsupportedBackend }
+
+@derive(Copy, Show)
+pub enum TransformError {
+    BufferLength { expected: u64, real: u64, imaginary: u64 },
+    WorkspaceTooSmall { required: u64, available: u64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Forward, Inverse }
+@derive(Copy, Eq, Show)
+pub enum Backend { Scalar, X86, Arm64, Wasm }
+@derive(Copy, Eq, Show)
+pub enum Layout { Split, Interleaved }
+@derive(Copy, Eq, Show)
+pub enum Mode { InPlace, Into, Destructive }
+@derive(Copy, Eq, Show)
+pub enum Algorithm { Radix2, Mixed, GoodThomas, Rader, Bluestein }
+
+// Lengths count complex slots, not bytes. Each section is reused across blocks.
+@derive(Copy, Eq, Show)
+pub struct Scratch { kernel: u64, inner: u64, adapter: u64 }
+
+pub fn Scratch.len(s: Scratch) -> u64 { s.kernel + s.inner + s.adapter }
+
+/// Minimum storage that can run either plan, one at a time.
+pub fn Scratch.merge(s: Scratch, other: Scratch) -> Scratch {
+    Scratch {
+        kernel: if s.kernel > other.kernel { s.kernel } else { other.kernel },
+        inner: if s.inner > other.inner { s.inner } else { other.inner },
+        adapter: if s.adapter > other.adapter { s.adapter } else { other.adapter },
+    }
+}
+
+priv fn check_space(required: u64, available: u64) fails { TransformError } {
+    if required > available { fail .WorkspaceTooSmall { required, available } }
+}
+
+priv fn exact(expected: u64, real: u64, imaginary: u64) fails { TransformError } {
+    if real != expected || imaginary != expected { fail .BufferLength { expected, real, imaginary } }
+}
+
+priv struct Recipe {
+    n: u64, kind: Algorithm, size: u64, stages: Vec<u64>,
+    a: u64 = 0, right: Vec<u64> = [],
+}
+
+priv fn check_size(n: u64) fails { PlanError } {
+    if n == 0 { fail .ZeroLength }
+    if n > (1u64 << 58) { fail .TooLarge { n } }
+}
+
+priv fn power_two(n: u64) -> bool { n != 0 && (n & (n - 1)) == 0 }
+
+priv fn product(a: u64, b: u64) -> u64 fails { PlanError } {
+    check_size(a)?
+    check_size(b)?
+    if a > (1u64 << 58) / b { fail .TooLarge { n: a } }
+    a * b
+}
+
+priv fn coprime(a: u64, b: u64) -> bool {
+    let x = a
+    let y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x == 1
+}
+
+// The automatic planner only uses bounded radices. Explicit decompositions
+// may request a larger prime leg, evaluated by the general Stockham stage.
+priv fn factors(n: u64, bound: u64) -> Vec<u64> {
+    let rest = n
+    let stages: Vec<u64> = []
+    for r in [4u64, 2u64, 3u64, 5u64, 7u64] {
+        while rest % r == 0 {
+            stages.push(r)
+            rest = rest / r
+        }
+    }
+    let d = 11u64
+    while d <= bound && d <= rest / d {
+        while rest % d == 0 {
+            stages.push(d)
+            rest = rest / d
+        }
+        d += 2
+    }
+    if rest > bound { return [] }
+    if rest > 1 { stages.push(rest) }
+    stages
+}
+
+priv fn convolution(n: u64, m: u64, kind: Algorithm) -> Recipe fails { PlanError } {
+    check_size(m)?
+    if kind == .Bluestein && m < 2 * n - 1 { fail .InvalidFactors }
+    let stages: Vec<u64> = if power_two(m) { [] } else { factors(m, m) }
+    Recipe { n, kind, size: m, stages }
+}
+
+// Stockham reads and writes distinct buffers, so a final vector may
+// repeat lanes of the previous one without observing its outputs.
+priv fn vector_width(p: u64, radix: u64) -> bool {
+    p >= 4 && (radix <= 5 || radix == 7 || radix == 11 || radix == 13 || radix == 17)
+}
+
+@derive(Copy, Eq)
+priv enum PassKind { Scalar, Indexed, Packed }
+
+// Choose the coefficient layout from the full recipe, even when unpacking
+// consumes the first stage. Prime bases always use indexed outer roots.
+priv fn pass_kind(r: Recipe, backend: Backend) -> PassKind {
+    if backend == .Scalar { return .Scalar }
+    if r.a != 0 || r.stages.len() < 2 || r.stages[0] != 4 { return .Indexed }
+    for radix in r.stages { if radix > 5 { return .Indexed } }
+    .Packed
+}
+
+priv fn select_backend(r: Recipe, request: Option<Backend>) -> Backend fails { PlanError } {
+    let vector = (r.stages.is_empty() && r.size >= 8) || (r.kind == .Mixed && r.a != 0)
+    let p = 1u64
+    for radix in r.stages {
+        if vector_width(p, radix) { vector = true; break }
+        p *= radix
+    }
+    if request is .Some(backend) {
+        if backend != .Scalar && !vector { fail .UnsupportedBackend }
+        return backend
+    }
+    if vector { native_backend() } else { .Scalar }
+}
+
+priv fn uniform(n: u64, radix: u64) -> Recipe fails { PlanError } {
+    check_size(n)?
+    let stages: Vec<u64> = []
+    let rest = n
+    while rest > 1 {
+        if rest % radix != 0 { fail .InvalidFactors }
+        rest = rest / radix
+        stages.push(radix)
+    }
+    Recipe { n, kind: .Mixed, size: n, stages }
+}
+
+priv fn automatic(n: u64) -> Recipe fails { PlanError } {
+    check_size(n)?
+    if power_two(n) { return Recipe { n, kind: .Radix2, size: n, stages: [] } }
+    let stages = factors(n, 13)
+    if !stages.is_empty() { return Recipe { n, kind: .Mixed, size: n, stages } }
+    // Use the largest supported base first. A 17-point pass can follow
+    // another base, or start the transform when the other factors are small.
+    for a in [41u64, 31u64, 17u64] {
+        if n > a && n % a == 0 {
+            let tail = factors(n / a, 17)
+            if !tail.is_empty() { return Recipe { n, kind: .Mixed, size: n, a, stages: tail } }
+        }
+    }
+    if !factors(n - 1, 7).is_empty() && is_prime(n) {
+        return convolution(n, n - 1, .Rader)?
+    }
+    let m = 1u64
+    while m < 2 * n - 1 { m *= 2 }
+    convolution(n, m, .Bluestein)?
+}
+
+priv fn is_prime(n: u64) -> bool {
+    if n < 2 || n % 2 == 0 { return n == 2 }
+    let d = 3u64
+    while d <= n / d {
+        if n % d == 0 { return false }
+        d += 2
+    }
+    true
+}
+
+// Planning only. Avoid overflow for large primes when finding a generator.
+priv fn mul_mod(a: u64, b: u64, n: u64) -> u64 {
+    if n <= (1u64 << 32) { return a * b % n }
+    let x = a
+    let y = b
+    let acc = 0u64
+    while y > 0 {
+        if y % 2 == 1 { acc = (acc + x) % n }
+        x = 2 * x % n
+        y = y / 2
+    }
+    acc
+}
+
+priv fn generator(n: u64) -> u64 {
+    let primes = factors(n - 1, n)
+    for g in 2..n {
+        let primitive = for q in primes {
+            let exponent = (n - 1) / (if q == 4 { 2u64 } else { q })
+            let base = g
+            let value = 1u64
+            while exponent != 0 {
+                if exponent % 2 == 1 { value = mul_mod(value, base, n) }
+                base = mul_mod(base, base, n)
+                exponent = exponent / 2
+            }
+            if value == 1 { break false }
+        } else { true }
+        if primitive { return g }
+    }
+    1
+}

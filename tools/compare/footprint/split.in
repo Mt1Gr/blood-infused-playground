@@ -1,0 +1,16 @@
+namespace comparison
+pub fn main() fails { bloodfft.PlanError, bloodfft.TransformError, std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let n = std.num.parse_u64(args[0])?
+        let plan = bloodfft.Plan.BACKEND(n)?
+        let work = plan.workspace()
+        let re = Vec.filled<f32>(n, 0.0)
+        let im = Vec.filled<f32>(n, 0.0)
+        re[1] = 1.0
+        plan.forward(mut re, mut im, mut work)?
+        let sum: f64 = 0.0
+        for i in 0..n { sum += (re[i] * re[i] + im[i] * im[i]).to_f64() }
+        std.sys.Stdio.write_out("${plan.scratch(.Split, .InPlace).len() * 8} $sum\n")?
+    }
+}

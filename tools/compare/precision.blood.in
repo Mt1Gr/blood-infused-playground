@@ -1,0 +1,163 @@
+namespace comparison
+
+// run.sh also instantiates this file with f64, Plan64 and Complex64.
+// Use the global sample index across blocks. See input() in src/main.rs.
+fn fill_f32(mut re: Vec<f32>, mut im: Vec<f32>, n: u64, zero: bool) {
+    for i in 0..re.len() {
+        let r = ((i * 73 + i * i * 19 + n * 11 + 17) % 509).to_i64() - 254
+        let j = ((i * 151 + i * i * 7 + n * 23 + 29) % 503).to_i64() - 251
+        let x = (r * 4294967296 + 2 * i.to_i64() + 1).to_f32() / 1099511627776.0
+        let y = (j * 4294967296 - 4 * i.to_i64() - 3).to_f32() / 2199023255552.0
+        re[i] = std.f32.black_box(if zero { 0.0 } else { x })
+        im[i] = std.f32.black_box(if zero { 0.0 } else { y })
+    }
+}
+
+fn split_f32(re: Vec<f32>, im: Vec<f32>, x: Vec<f32>, y: Vec<f32>) {
+    for i in 0..re.len() {
+        assert re[i].to_bits() == x[i].to_bits()
+        assert im[i].to_bits() == y[i].to_bits()
+    }
+}
+
+fn packed_f32(data: Vec<bloodfft.Complex>, x: Vec<f32>, y: Vec<f32>) {
+    for i in 0..data.len() {
+        assert data[i].re.to_bits() == x[i].to_bits()
+        assert data[i].im.to_bits() == y[i].to_bits()
+    }
+}
+
+fn check_f32(n: u64, name: str) needs { std.sys.Stdio } fails { bloodfft.PlanError, bloodfft.TransformError, std.sys.IoError } {
+    let plan = bloodfft.Plan.new(n)?
+    assert plan.len() == n
+    let direction = if name == "forward" { bloodfft.Direction.Forward } else { bloodfft.Direction.Inverse }
+    let work = plan.workspace()
+    let re = Vec.filled<f32>(2 * n, 0.0)
+    let im = Vec.filled<f32>(2 * n, 0.0)
+    fill_f32(mut re, mut im, n, false)
+    let x: Vec<f32> = []
+    let y: Vec<f32> = []
+    for offset in [0u64, n] {
+        let a = Vec.filled<f32>(n, 0.0)
+        let b = Vec.filled<f32>(n, 0.0)
+        for i in 0..n {
+            a[i] = re[offset + i]
+            b[i] = im[offset + i]
+        }
+        if name == "forward" {
+            plan.forward(mut a, mut b, mut work)?
+        } else {
+            plan.inverse(mut a, mut b, mut work)?
+        }
+        for i in 0..n {
+            x.push(a[i])
+            y.push(b[i])
+        }
+    }
+
+    // Only stream the common output after both strict paths agree bit for bit.
+    let scalar = bloodfft.Plan.scalar(n)?
+    assert scalar.backend() == .Scalar
+    layouts_f32(scalar, direction, re, im, x, y)?
+    let coverage = "scalar"
+    if plan.backend() != .Scalar {
+        let vector = bloodfft.Plan.simd(n)?
+        assert vector.backend() == plan.backend()
+        layouts_f32(vector, direction, re, im, x, y)?
+        coverage = "both"
+    }
+    let text = "CASE f32 $n $name $coverage\n"
+    for i in 0..re.len() {
+        text.push("$i ${re[i].to_bits()} ${im[i].to_bits()} ${x[i].to_bits()} ${y[i].to_bits()}\n")
+    }
+    std.sys.Stdio.write_out(text)?
+}
+
+fn layouts_f32(plan: bloodfft.Plan, direction: bloodfft.Direction, re: Vec<f32>, im: Vec<f32>, x: Vec<f32>, y: Vec<f32>) fails { bloodfft.TransformError } {
+    let n = plan.len()
+    let buffered = plan.buffered_workspace()
+    for count in [n, 2 * n] {
+        let a = re.slice(0, count)
+        let b = im.slice(0, count)
+        let out_re = Vec.filled<f32>(count, 9.0)
+        let out_im = Vec.filled<f32>(count, 9.0)
+        plan.process_into(direction, a, b, mut out_re, mut out_im, mut buffered)?
+        split_f32(out_re, out_im, x, y)
+        split_f32(a, b, re, im)
+        let r = a.clone()
+        let s = b.clone()
+        plan.batch(direction, mut r, mut s, mut buffered)?
+        split_f32(r, s, x, y)
+        // Fresh outputs prevent a skipped write from reusing a correct result.
+        let dr = Vec.filled<f32>(count, 9.0)
+        let di = Vec.filled<f32>(count, 9.0)
+        plan.process_destructive(direction, mut a, mut b, mut dr, mut di, mut buffered)?
+        split_f32(dr, di, x, y)
+
+        let data: Vec<bloodfft.Complex> = []
+        for i in 0..count { data.push(bloodfft.Complex { re: re[i], im: im[i] }) }
+        let output = Vec.filled(count, bloodfft.Complex { re: 9.0, im: 9.0 })
+        plan.interleaved_into(direction, data, mut output, mut buffered)?
+        packed_f32(output, x, y)
+        packed_f32(data, re, im)
+        let inplace = data.clone()
+        plan.interleaved(direction, mut inplace, mut buffered)?
+        packed_f32(inplace, x, y)
+        let dest = Vec.filled(count, bloodfft.Complex { re: 9.0, im: 9.0 })
+        plan.interleaved_destructive(direction, mut data, mut dest, mut buffered)?
+        packed_f32(dest, x, y)
+    }
+}
+
+fn bench_f32(n: u64, direction: bloodfft.Direction) needs { std.sys.Stdio, std.sys.Clock } fails { bloodfft.PlanError, bloodfft.TransformError, std.sys.IoError } {
+    let scalar = bloodfft.Plan.scalar(n)?
+    let vector = bloodfft.Plan.simd(n)?
+    assert scalar.backend() == .Scalar && vector.backend() != .Scalar
+    time_f32(scalar, direction, "scalar")?
+    time_f32(vector, direction, "simd")?
+}
+
+fn time_f32(plan: bloodfft.Plan, direction: bloodfft.Direction, backend: str) needs { std.sys.Stdio, std.sys.Clock } fails { bloodfft.TransformError, std.sys.IoError } {
+    let n = plan.len()
+    let work = plan.workspace()
+    let buffered = plan.buffered_workspace()
+    let re = Vec.filled<f32>(n, 0.0)
+    let im = Vec.filled<f32>(n, 0.0)
+    let data = Vec.filled(n, bloodfft.Complex { re: 0.0, im: 0.0 })
+    for signal in ["zero", "nonzero"] {
+        fill_f32(mut re, mut im, n, signal == "zero")
+        for i in 0..n { data[i] = bloodfft.Complex { re: re[i], im: im[i] } }
+        let real = re.clone()
+        let imaginary = im.clone()
+        let source = data.clone()
+        let split: Vec<u64> = Vec.with_capacity(111)
+        let packed: Vec<u64> = Vec.with_capacity(111)
+        for trial in 0..111 {
+            for i in 0..n { re[i] = real[i]; im[i] = imaginary[i] }
+            let timer = std.time.Timer.start()
+            if direction == .Forward {
+                plan.forward(mut re, mut im, mut work)?
+            } else {
+                plan.inverse(mut re, mut im, mut work)?
+            }
+            split.push(timer.elapsed_ns())
+            for i in 0..n {
+                std.f32.black_box(re[i])
+                std.f32.black_box(im[i])
+            }
+        }
+        for trial in 0..111 {
+            for i in 0..n { data[i] = source[i] }
+            let timer = std.time.Timer.start()
+            plan.interleaved(direction, mut data, mut buffered)?
+            packed.push(timer.elapsed_ns())
+            for i in 0..n {
+                std.f32.black_box(data[i].re)
+                std.f32.black_box(data[i].im)
+            }
+        }
+        for trial in 10..111 {
+            std.sys.Stdio.write_out("TIME $backend f32 $n $signal ${trial - 10} ${split[trial]} ${packed[trial]}\n")?
+        }
+    }
+}

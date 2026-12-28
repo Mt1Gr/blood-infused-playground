@@ -1,0 +1,35 @@
+namespace comparison
+
+fn check(n: u64) needs { std.sys.Stdio } fails { bloodfft.PlanError, bloodfft.TransformError, std.sys.IoError } {
+    for name in ["forward", "inverse"] {
+        check_f32(n, name)?
+        check_f64(n, name)?
+    }
+}
+
+pub fn main() fails { bloodfft.PlanError, bloodfft.TransformError, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let mode = args.get_cloned(0) ?? "check"
+        let sizes: Vec<u64> = [256, 480, 1023, 1024, 1025, 1200, 1201, 4096, 65536]
+        let holdouts: Vec<u64> = [512, 2048, 16384, 960, 1440, 992, 1054, 984, 1066, 1153, 1297]
+        if mode == "check" || args.get_cloned(1) == .Some("holdouts") {
+            for n in holdouts { sizes.push(n) }
+        }
+        if mode == "check" {
+            for n in 1..1001 { check(n)? }
+            for n in sizes {
+                if n > 1000 { check(n)? }
+            }
+        } else if std.os.target() is .Wasm {
+            // Blood's WASI runtime exposes stdio but not the benchmark clock.
+            fail std.Malformed { at: 0 }
+        } else if mode == "bench" || mode == "inverse" {
+            let direction = if mode == "bench" { bloodfft.Direction.Forward } else { bloodfft.Direction.Inverse }
+            for n in sizes {
+                bench_f32(n, direction)?
+                bench_f64(n, direction)?
+            }
+        } else { fail std.Malformed { at: 0 } }
+    }
+}

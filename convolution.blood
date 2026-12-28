@@ -1,0 +1,97 @@
+namespace bloodfft
+
+priv fn inner_fft(recipe: Recipe, table: Vec<Complex>, rotations: Vec<f32>, backend: Backend,
+                  mut re: [f32], mut im: [f32], mut aux: Pair) {
+    if recipe.stages.is_empty() {
+        radix2(mut re, mut im, recipe.size, table, rotations)
+    } else {
+        mixed(mut re, mut im, mut aux.re, mut aux.im, recipe.stages, table, rotations, pass_kind(recipe, backend))
+    }
+}
+
+// Both prime-length reductions use a cyclic convolution. Fold the inverse
+// scale into the fixed kernel once, outside the execution loop.
+priv fn prepare_kernel(mut p: Plan) {
+    let m = p.recipe.size
+    let n = p.recipe.n
+    let kr: Vec<f32> = Vec.filled(m, 0.0)
+    let ki: Vec<f32> = Vec.filled(m, 0.0)
+    if p.recipe.kind == .Rader {
+        let g = generator(n)
+        let j = 1u64
+        for i in 0..m {
+            p.powers.push(j)
+            let w = rotation(-2.0 * std.f64.PI * j.to_f64() / n.to_f64())
+            kr[i] = w.re
+            ki[i] = w.im
+            j = mul_mod(j, g, n)
+        }
+    } else {
+        let square = 0u64
+        for k in 0..n {
+            let w = rotation(-std.f64.PI * square.to_f64() / n.to_f64())
+            p.chirp.push(w)
+            kr[k] = w.re
+            ki[k] = -w.im
+            if k > 0 { kr[m - k] = w.re; ki[m - k] = -w.im }
+            square = (square + 2 * k + 1) % (2 * n)
+        }
+    }
+    let aux = pair(if p.recipe.stages.is_empty() { 0u64 } else { m })
+    inner_fft(p.recipe, p.table, p.rotations, p.backend, mut kr, mut ki, mut aux)
+    let scale = 1.0 / m.to_f32()
+    for i in 0..m { kr[i] *= scale; ki[i] *= scale }
+    p.kr = move kr
+    p.ki = move ki
+}
+
+priv fn convolve(p: Plan, mut re: [f32], mut im: [f32], mut work: Pair, mut aux: Pair) {
+    let m = p.recipe.size
+    let n = p.recipe.n
+    let wr = work.re.slice_mut(0, m)
+    let wi = work.im.slice_mut(0, m)
+    let rader = p.recipe.kind == .Rader
+    let x = re[0]
+    let y = im[0]
+    if rader {
+        // Reverse the exponents on input: g^(-i) * g^k = g^(k-i).
+        wr[0] = re[1]
+        wi[0] = im[1]
+        for i in 1..m {
+            let j = p.powers[m - i]
+            wr[i] = re[j]
+            wi[i] = im[j]
+        }
+    } else {
+        for i in 0..n {
+            let w = p.chirp[i]
+            wr[i] = re[i] * w.re - im[i] * w.im
+            wi[i] = re[i] * w.im + im[i] * w.re
+        }
+        for i in n..m { wr[i] = 0.0; wi[i] = 0.0 }
+    }
+    inner_fft(p.recipe, p.table, p.rotations, p.backend, mut wr, mut wi, mut aux)
+    if rader { re[0] = x + wr[0]; im[0] = y + wi[0] }
+    let kr = p.kr[0..m]
+    let ki = p.ki[0..m]
+    for i in 0..m {
+        let r = wr[i]
+        let s = wi[i]
+        wr[i] = r * kr[i] - s * ki[i]
+        wi[i] = -(r * ki[i] + s * kr[i])
+    }
+    inner_fft(p.recipe, p.table, p.rotations, p.backend, mut wr, mut wi, mut aux)
+    if rader {
+        for i in 0..m {
+            let j = p.powers[i]
+            re[j] = x + wr[i]
+            im[j] = y - wi[i]
+        }
+    } else {
+        for i in 0..n {
+            let w = p.chirp[i]
+            re[i] = wr[i] * w.re + wi[i] * w.im
+            im[i] = wr[i] * w.im - wi[i] * w.re
+        }
+    }
+}

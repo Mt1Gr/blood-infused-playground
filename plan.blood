@@ -1,0 +1,147 @@
+namespace bloodfft
+
+@derive(Copy, Eq, Show)
+pub struct Complex { re: f32, im: f32 }
+
+pub struct Plan {
+    priv recipe: Recipe, priv backend: Backend, priv table: Vec<Complex>,
+    priv rotations: Vec<f32> = [],
+    priv chirp: Vec<Complex> = [], priv powers: Vec<u64> = [],
+    priv kr: Vec<f32> = [], priv ki: Vec<f32> = [],
+}
+
+priv fn rotation(angle: f64) -> Complex {
+    let (s, c) = angle.sin_cos()
+    Complex { re: c.to_f32(), im: s.to_f32() }
+}
+
+priv fn roots(n: u64, count: u64) -> Vec<Complex> {
+    let step = -2.0 * std.f64.PI / n.to_f64()
+    let table: Vec<Complex> = Vec.with_capacity(count)
+    for k in 0..count { table.push(rotation(step * k.to_f64())) }
+    table
+}
+
+// Each pass consumes (radix - 1) * p roots. Starting at p = 4 the
+// ranges [p, radix*p) tile the table, leaving four butterfly constants.
+priv fn packed_roots(n: u64, stages: [u64]) -> Vec<f32> {
+    let table = Vec.filled<f32>(2 * n, 0.0)
+    let step = -2.0 * std.f64.PI / n.to_f64()
+    let t = 0u64
+    for index in [n / 3, n / 5, 2 * (n / 5), 4 * (n / 5)] {
+        let w = rotation(step * index.to_f64())
+        table[t] = w.re
+        table[n + t] = w.im
+        t += 1
+    }
+    for radix in stages[1..stages.len()] {
+        let p = t
+        let groups = n / (radix * p)
+        for leg in 1..radix {
+            for k in 0..p {
+                let w = rotation(step * (k * leg * groups).to_f64())
+                table[t] = w.re
+                table[n + t] = w.im
+                t += 1
+            }
+        }
+    }
+    table
+}
+
+priv fn build_plan(move recipe: Recipe, backend: Backend) -> Plan {
+    let m = recipe.size
+    let binary = recipe.stages.is_empty() && recipe.kind != .GoodThomas && recipe.kind != .Mixed
+    let packed = pass_kind(recipe, backend) == .Packed
+    let table = if binary {
+        if backend == .Scalar { roots(m, m / 2) } else { [] }
+    } else if packed { [] } else { roots(m, m) }
+    let plan = Plan { recipe, backend, table }
+    if packed { plan.rotations = packed_roots(m, plan.recipe.stages) }
+    if binary && backend != .Scalar { plan.rotations = radix_table(m) }
+    if plan.recipe.kind == .Mixed && plan.recipe.a != 0 { prepare_prime(mut plan) }
+    if plan.recipe.kind == .Bluestein || plan.recipe.kind == .Rader { prepare_kernel(mut plan) }
+    plan
+}
+
+priv fn requested_plan(n: u64, request: Option<Backend>) -> Plan fails { PlanError } {
+    let recipe = automatic(n)?
+    let backend = select_backend(recipe, request)?
+    build_plan(move recipe, backend)
+}
+
+pub fn Plan.new(n: u64) -> Plan fails { PlanError } { requested_plan(n, .None)? }
+pub fn Plan.scalar(n: u64) -> Plan fails { PlanError } { requested_plan(n, .Some(.Scalar))? }
+/// Require a native vector kernel. Only Plan.new may fall back to scalar.
+pub fn Plan.simd(n: u64) -> Plan fails { PlanError } { requested_plan(n, .Some(require_simd()?))? }
+
+pub fn Plan.radix2(n: u64) -> Plan fails { PlanError } {
+    check_size(n)?
+    if !power_two(n) { fail .InvalidFactors }
+    build_plan(Recipe { n, kind: .Radix2, size: n, stages: [] }, .Scalar)
+}
+
+pub fn Plan.radix3(n: u64) -> Plan fails { PlanError } { build_plan(uniform(n, 3)?, .Scalar) }
+pub fn Plan.radix4(n: u64) -> Plan fails { PlanError } { build_plan(uniform(n, 4)?, .Scalar) }
+pub fn Plan.butterfly(n: u64) -> Plan fails { PlanError } {
+    check_size(n)?
+    if n != 2 && n != 3 && n != 4 && n != 5 && n != 7 { fail .InvalidFactors }
+    build_plan(uniform(n, n)?, .Scalar)
+}
+
+pub fn Plan.mixed_radix(a: u64, b: u64) -> Plan fails { PlanError } {
+    let n = product(a, b)?
+    let stages = factors(a, a)
+    for r in factors(b, b) { stages.push(r) }
+    build_plan(Recipe { n, kind: .Mixed, size: n, stages }, .Scalar)
+}
+
+pub fn Plan.good_thomas(a: u64, b: u64) -> Plan fails { PlanError } {
+    let n = product(a, b)?
+    if a < 2 || b < 2 || !coprime(a, b) { fail .InvalidFactors }
+    build_plan(Recipe { n, kind: .GoodThomas, size: n, a, stages: factors(a, a), right: factors(b, b) }, .Scalar)
+}
+
+pub fn Plan.bluestein(n: u64, m: u64) -> Plan fails { PlanError } {
+    check_size(n)?
+    build_plan(convolution(n, m, .Bluestein)?, .Scalar)
+}
+
+pub fn Plan.rader(n: u64) -> Plan fails { PlanError } {
+    check_size(n)?
+    if !is_prime(n) { fail .NotPrime }
+    build_plan(convolution(n, n - 1, .Rader)?, .Scalar)
+}
+
+pub fn Plan.len(p: Plan) -> u64 { p.recipe.n }
+pub fn Plan.algorithm(p: Plan) -> Algorithm { p.recipe.kind }
+pub fn Plan.backend(p: Plan) -> Backend { p.backend }
+
+/// The cache lends plans. Finish using a plan before changing the cache.
+pub struct Planner { priv request: Option<Backend>, priv plans: Map<u64, Plan> }
+
+pub fn Planner.new() -> Planner { Planner { request: .None, plans: Map.new() } }
+pub fn Planner.scalar() -> Planner { Planner { request: .Some(.Scalar), plans: Map.new() } }
+pub fn Planner.simd() -> Planner fails { PlanError } { Planner { request: .Some(require_simd()?), plans: Map.new() } }
+pub fn Planner.x86() -> Planner fails { PlanError } {
+    if native_backend() != .X86 { fail .UnsupportedBackend }
+    Planner { request: .Some(.X86), plans: Map.new() }
+}
+pub fn Planner.arm64() -> Planner fails { PlanError } {
+    if native_backend() != .Arm64 { fail .UnsupportedBackend }
+    Planner { request: .Some(.Arm64), plans: Map.new() }
+}
+pub fn Planner.wasm() -> Planner fails { PlanError } {
+    if native_backend() != .Wasm { fail .UnsupportedBackend }
+    Planner { request: .Some(.Wasm), plans: Map.new() }
+}
+pub fn Planner.len(cache: Planner) -> u64 { cache.plans.len() }
+pub fn Planner.clear(mut cache: Planner) { cache.plans = Map.new() }
+pub fn Planner.plan(mut cache: Planner, n: u64) -> view Plan fails { PlanError } {
+    if !cache.plans.contains(n) {
+        let plan = requested_plan(n, cache.request)?
+        cache.plans.insert(n, move plan)
+    }
+    let .Some(p) = cache.plans.get_view(n) else { fail .ZeroLength }
+    p
+}

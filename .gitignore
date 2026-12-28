@@ -6,5 +6,5 @@
 *.exp
 *.o
 *.obj
-/playground
+.amp/in/orb-backup/compare/
 .amp/portals/*

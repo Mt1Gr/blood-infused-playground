@@ -1,0 +1,41 @@
+namespace comparison
+
+fn single(n: u64) needs { std.sys.Stdio, std.sys.Clock } fails { bloodfft.PlanError, std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    let plan = bloodfft.PlanSUFFIX.BACKEND(n)?
+    let ns = timer.elapsed_ns()
+    let split = plan.scratch(.Split, .InPlace).len()
+    let inter = plan.scratch(.Interleaved, .InPlace).len()
+    // The baseline used the same maximum in all three modes.
+    for mode in [bloodfft.Mode.Into, bloodfft.Mode.Destructive] {
+        assert plan.scratch(.Split, mode).len() <= split
+        assert plan.scratch(.Interleaved, mode).len() <= inter
+    }
+    std.sys.Stdio.write_out("T $ns $split $inter\n")?
+    std.sys.Stdio.write_out("P\n")?
+    assert plan.len().black_box() == n
+}
+
+pub fn main() fails { bloodfft.PlanError, std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let n = std.num.parse_u64(args[0])?
+        single(n)?
+        std.sys.Stdio.write_out("E\n")?
+        if args.len() == 2 {
+            let cache = bloodfft.PlannerSUFFIX.BACKEND()TRY
+            let count = 0u64
+            for size in [256u64, 480, 1023, 1024, 1025, 1200, 1201, 4096, 65536] {
+                assert cache.plan(size)?.len() == size
+                count += 1
+                assert cache.plan(size)?.len() == size
+                assert cache.len() == count
+                if size == n { break }
+            }
+            std.sys.Stdio.write_out("C\n")?
+            cache.clear()
+            assert cache.len() == 0
+            std.sys.Stdio.write_out("E\n")?
+        }
+    }
+}

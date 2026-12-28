@@ -1,0 +1,18 @@
+namespace bloodfft
+
+// SIMD128 is part of Blood's default Wasm build. Native builds use the
+// architecture reported by the OS, without assuming optional AVX features.
+priv fn native_backend() -> Backend {
+    if std.os.target() is .Wasm { return .Wasm }
+    match std.os.host_arch_raw() {
+        .Some(.X86_64) => .X86,
+        .Some(.Aarch64) => .Arm64,
+        .None => .Scalar,
+    }
+}
+
+priv fn require_simd() -> Backend fails { PlanError } {
+    let backend = native_backend()
+    if backend == .Scalar { fail .UnsupportedBackend }
+    backend
+}

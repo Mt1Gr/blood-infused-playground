@@ -1,0 +1,109 @@
+namespace bloodfft
+
+// Powers of a generator enumerate one member of each ± pair before
+// reaching -1. With both axes in this order the root index is j + k.
+priv fn prepare_prime(mut p: Plan) {
+    let radix = p.recipe.a
+    let stride = p.len() / radix
+    let g = generator(radix)
+    let leg = 1u64
+    p.powers.reserve(radix / 2)
+    p.kr.reserve(radix - 2)
+    p.ki.reserve(radix - 2)
+    for k in 0..(radix - 2) {
+        if k < radix / 2 { p.powers.push(leg) }
+        let w = p.table[leg * stride]
+        p.kr.push(w.re)
+        p.ki.push(w.im)
+        leg = (g * leg) % radix
+    }
+}
+
+// The planner only admits 17, 31 and 41 here. Specialize the pair count so
+// the fixed arrays and dot products have known bounds in each kernel.
+@inline(always)
+@overflow(wrap)
+priv fn prime_pairs(p: Plan, re: [f32], im: [f32], mut wr: [f32], mut wi: [f32], radix: u64) {
+    let stride = p.len() / radix
+    let pairs = radix / 2
+    let powers = p.powers[0..pairs]
+    let real = p.kr[0..(radix - 2)]
+    let imag = p.ki[0..(radix - 2)]
+    for g in 0..stride {
+        let base = radix * g
+        let zero = Complex { re: 0.0, im: 0.0 }
+        let sums: [Complex; 20] = [zero; 20]
+        let diffs: [Complex; 20] = [zero; 20]
+        let dc_r = re[g]
+        let dc_i = im[g]
+        for k in 0..pairs {
+            let a = g + powers[k] * stride
+            let b = g + (radix - powers[k]) * stride
+            sums[k] = Complex { re: re[a] + re[b], im: im[a] + im[b] }
+            diffs[k] = Complex { re: re[a] - re[b], im: im[a] - im[b] }
+            dc_r += sums[k].re
+            dc_i += sums[k].im
+        }
+        wr[base] = dc_r
+        wi[base] = dc_i
+        let j = 0u64
+        if p.backend != .Scalar {
+            let lanes = 8u64
+            while j < pairs {
+                // Overlap the last tile to stay within the rotation table.
+                if j + lanes > pairs { j = pairs - lanes }
+                let cr = std.simd.f32x8.splat(re[g])
+                let ci = std.simd.f32x8.splat(im[g])
+                let sr = std.simd.f32x8.splat(0.0)
+                let si = std.simd.f32x8.splat(0.0)
+                for k in 0..pairs {
+                    let x = std.simd.f32x8.load_slice(real, j + k)
+                    let y = std.simd.f32x8.load_slice(imag, j + k)
+                    cr = std.simd.f32x8.fma(std.simd.f32x8.splat(sums[k].re), x, cr)
+                    ci = std.simd.f32x8.fma(std.simd.f32x8.splat(sums[k].im), x, ci)
+                    sr = std.simd.f32x8.fma(std.simd.f32x8.splat(-diffs[k].im), y, sr)
+                    si = std.simd.f32x8.fma(std.simd.f32x8.splat(diffs[k].re), y, si)
+                }
+                for lane in 0..lanes {
+                    let bin = powers[j + lane]
+                    wr[base + bin] = std.simd.f32x8.lane(cr + sr, lane)
+                    wi[base + bin] = std.simd.f32x8.lane(ci + si, lane)
+                    wr[base + radix - bin] = std.simd.f32x8.lane(cr - sr, lane)
+                    wi[base + radix - bin] = std.simd.f32x8.lane(ci - si, lane)
+                }
+                j += lanes
+            }
+        } else {
+            // Accumulate independent columns together. The coefficients form
+            // consecutive windows and each column retains the original order.
+            let cr: [f32; 20] = [re[g]; 20]
+            let ci: [f32; 20] = [im[g]; 20]
+            let sr: [f32; 20] = [0.0; 20]
+            let si: [f32; 20] = [0.0; 20]
+            for k in 0..pairs {
+                for col in 0..pairs {
+                    let t = col + k
+                    cr[col] = std.f32.fma(sums[k].re, real[t], cr[col])
+                    ci[col] = std.f32.fma(sums[k].im, real[t], ci[col])
+                    sr[col] = std.f32.fma(-diffs[k].im, imag[t], sr[col])
+                    si[col] = std.f32.fma(diffs[k].re, imag[t], si[col])
+                }
+            }
+            for col in 0..pairs {
+                let bin = powers[col]
+                wr[base + bin] = cr[col] + sr[col]
+                wi[base + bin] = ci[col] + si[col]
+                wr[base + radix - bin] = cr[col] - sr[col]
+                wi[base + radix - bin] = ci[col] - si[col]
+            }
+        }
+    }
+}
+
+priv fn prime_mixed(p: Plan, mut re: [f32], mut im: [f32], mut wr: Vec<f32>, mut wi: Vec<f32>) -> bool {
+    let a = p.recipe.a
+    if a == 17 { prime_pairs(p, re, im, mut wr, mut wi, 17) }
+    else if a == 31 { prime_pairs(p, re, im, mut wr, mut wi, 31) }
+    else { prime_pairs(p, re, im, mut wr, mut wi, 41) }
+    passes(mut re, mut im, mut wr, mut wi, p.recipe.stages, p.table, p.rotations, 1, a, true, pass_kind(p.recipe, p.backend))
+}
