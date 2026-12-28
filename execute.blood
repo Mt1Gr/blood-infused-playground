@@ -201,9 +201,12 @@ priv fn transform_block(p: Plan, data: [Complex], mut work: Workspace, sign: f32
     if first {
         unpack_four(data, mut work.adapter, sign, false, p.backend != .Scalar)
     } else {
+        // Bound both destinations once, even when reusing a larger workspace.
+        let re = work.adapter.re.slice_mut(0, data.len())
+        let im = work.adapter.im.slice_mut(0, data.len())
         for i in 0..data.len() {
-            work.adapter.re[i] = data[i].re
-            work.adapter.im[i] = sign * data[i].im
+            re[i] = data[i].re
+            im[i] = sign * data[i].im
         }
     }
     if ordinary {

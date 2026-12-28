@@ -5,6 +5,47 @@ priv fn rotated_leg(re: [f32], im: [f32], i: u64, w: Complex) -> Complex {
     Complex { re: std.f32.fma(re[i], w.re, -im[i] * w.im), im: std.f32.fma(re[i], w.im, im[i] * w.re) }
 }
 
+@inline(never)
+@overflow(wrap)
+priv fn final_five(re: [f32], im: [f32], mut out_re: [f32], mut out_im: [f32], table: Vec<Complex>, p: u64) {
+    // The two output pairs use roots (1, 2) and (2, 4). Keep
+    // the same FMA order as the vector and general paired passes.
+    assert p <= re.len() / 5 && p <= im.len() / 5
+    assert p <= out_re.len() / 5 && p <= out_im.len() / 5 && p <= table.len() / 5
+    let w1 = table[p]
+    let w2 = table[2 * p]
+    let w4 = table[4 * p]
+    for i in 0..p {
+        let a = rotated_leg(re, im, i + p, table[i])
+        let b = rotated_leg(re, im, i + 2 * p, table[2 * i])
+        let c = rotated_leg(re, im, i + 3 * p, table[3 * i])
+        let d = rotated_leg(re, im, i + 4 * p, table[4 * i])
+        let x = re[i]
+        let y = im[i]
+        let ar = a.re + d.re
+        let ai = a.im + d.im
+        let br = b.re + c.re
+        let bi = b.im + c.im
+        out_re[i] = x + ar + br
+        out_im[i] = y + ai + bi
+        let cr = std.f32.fma(br, w2.re, std.f32.fma(ar, w1.re, x))
+        let ci = std.f32.fma(bi, w2.re, std.f32.fma(ai, w1.re, y))
+        let sr = std.f32.fma(-(b.im - c.im), w2.im, std.f32.fma(-(a.im - d.im), w1.im, 0.0))
+        let si = std.f32.fma(b.re - c.re, w2.im, std.f32.fma(a.re - d.re, w1.im, 0.0))
+        out_re[i + p] = cr + sr
+        out_im[i + p] = ci + si
+        out_re[i + 4 * p] = cr - sr
+        out_im[i + 4 * p] = ci - si
+        let er = std.f32.fma(br, w4.re, std.f32.fma(ar, w2.re, x))
+        let ei = std.f32.fma(bi, w4.re, std.f32.fma(ai, w2.re, y))
+        let tr = std.f32.fma(-(b.im - c.im), w4.im, std.f32.fma(-(a.im - d.im), w2.im, 0.0))
+        let ti = std.f32.fma(b.re - c.re, w4.im, std.f32.fma(a.re - d.re, w2.im, 0.0))
+        out_re[i + 2 * p] = er + tr
+        out_im[i + 2 * p] = ei + ti
+        out_re[i + 3 * p] = er - tr
+        out_im[i + 3 * p] = ei - ti
+    }
+}
 // Stockham combines radix blocks of p samples. Interleaved transforms
 // share a twiddle across each run of `lanes` adjacent samples.
 @inline(always)
@@ -192,6 +233,12 @@ priv fn passes(mut re: [f32], mut im: [f32], mut wr: [f32], mut wi: [f32], stage
             }
             index += 1
             p *= 3
+        } else if kind == .Scalar && radix == 5 && lanes == 1 && index == stages.len() {
+            if scratch {
+                final_five(wr, wi, mut re, mut im, table, p)
+            } else {
+                final_five(re, im, mut wr, mut wi, table, p)
+            }
         } else if scratch {
             stage(wr, wi, mut re, mut im, table, rotations, p, radix, lanes, kind)
         } else {
