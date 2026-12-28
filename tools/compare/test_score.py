@@ -9,6 +9,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import median as launches
 import score
 
 
@@ -29,7 +30,7 @@ class Scorer(unittest.TestCase):
         self.addCleanup(phases.stop)
 
     def snapshot(self, name, target=None, holdout=(BASE,) * 5, rust=BASE, baseline=BASE,
-                 run=1, binary=b'build'):
+                 run=1, binary=b'build', changed_layout='interleaved'):
         folder = self.root / name
         folder.mkdir(exist_ok=True)
         (folder / 'blood-compare').write_bytes(binary)
@@ -41,7 +42,7 @@ class Scorer(unittest.TestCase):
                     for key in sorted(score.EXPECTED):
                         b, p, n, signal, layout = key
                         blood = baseline
-                        if (signal, layout) == ('nonzero', 'interleaved'):
+                        if (signal, layout) == ('nonzero', changed_layout):
                             if target and n == '256' and b == 'simd':
                                 blood = target[i]
                             if (mode, b, p, n) == ('inverse', 'simd', 'f64', '992'):
@@ -63,6 +64,25 @@ class Scorer(unittest.TestCase):
                          0 if expected == 2 or '--retain' in command or '--control' in command else 641)
         return stderr.getvalue()
 
+    def test_launch_medians_are_independent_and_require_complete_inputs(self):
+        folder = self.snapshot('multi', target=[100, 300, 200, 500, 400])
+        for i, rust in enumerate([200, 100, 500, 300, 400], 1):
+            path = folder / f'bench.{i}.csv'
+            with (folder / f'bench{i}.csv').open() as source, path.open('w') as dest:
+                rows = csv.reader(source)
+                writer = csv.writer(dest)
+                writer.writerow(next(rows))
+                for row in rows:
+                    writer.writerow([*row[:6], rust, f'{int(row[5]) / rust:.6f}'])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            launches.combine(folder / 'bench')
+        self.assertIn('simd,f32,256,nonzero,interleaved,300,300,1.000000\n', out.getvalue())
+        self.assertIn('scalar,f64,512,nonzero,split,10000000,300,33333.333333\n', out.getvalue())
+        path.write_text(path.read_text().splitlines()[0] + '\n')
+        with self.assertRaises(ValueError):
+            launches.combine(folder / 'bench')
+
     def test_control_checks_both_orders_and_binary_identity(self):
         self.snapshot('a')
         self.snapshot('b')
@@ -73,6 +93,18 @@ class Scorer(unittest.TestCase):
         self.check_cli('--control a b', 2)
         (b / 'blood-compare').write_bytes(b'build')
         self.assertIn('differs from timed build', self.check_cli('--control a b', 2))
+
+    def test_split_gate_is_independent_of_interleaved(self):
+        self.snapshot('parent')
+        self.snapshot('candidate', holdout=[11_000_000] * 4 + [BASE], changed_layout='split')
+        control = '--control parent candidate'
+        self.assertIn('interleaved PASS', self.check_cli(control, 0))
+        self.assertIn('split NOISY', self.check_cli(control + ' --layout split', 1))
+        self.assertIn('992 >5% regression', self.check_cli(RETAIN + ' --layout split', 1))
+        self.snapshot('candidate', target=[9_000_000] * 5, changed_layout='split')
+        self.assertIn('split PASS', self.check_cli(RETAIN + ' --layout split', 0))
+        self.assertIn('interleaved FAIL', self.check_cli(RETAIN, 1))
+        self.check_cli('--first-place parent --layout split', 2)
 
     def test_pair_provenance(self):
         self.snapshot('parent')

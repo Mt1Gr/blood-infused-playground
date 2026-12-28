@@ -15,12 +15,34 @@ SCORED = {256, 480, 1023, 1024, 1025, 1200, 1201, 4096, 65536}
 HOLDOUTS = {512, 2048, 16384, 960, 1440, 992, 1054, 984, 1066, 1153, 1297}
 BACKENDS = ('scalar', 'simd')
 PRECISIONS = ('f32', 'f64')
+LAYOUTS = ('split', 'interleaved')
 MODES = {'bench': 'forward', 'inverse': 'inverse'}
 HEADER = 'backend,precision,n,signal,layout,blood_median_ns,rust_median_ns,blood_over_rust'.split(',')
 EXPECTED = set(product(BACKENDS, PRECISIONS, map(str, SCORED | HOLDOUTS),
-                       ('zero', 'nonzero'), ('split', 'interleaved')))
+                       ('zero', 'nonzero'), LAYOUTS))
 MEAN_LIMIT = Fraction(95, 100)
 MAX_LIMIT = Fraction(105, 100)
+
+
+def read_timings(path):
+    missing = EXPECTED.copy()
+    with path.open(newline='') as f:
+        rows = csv.reader(f, strict=True)
+        if next(rows, None) != HEADER:
+            raise ValueError(f'Invalid header: {path}')
+        for row in rows:
+            key = tuple(row[:5])
+            if len(row) != len(HEADER) or key not in missing:
+                raise ValueError(f'{path}:{rows.line_num}: unexpected or duplicate row {key}')
+            missing.remove(key)
+            if not all(re.fullmatch('[1-9][0-9]{0,38}', v) for v in row[5:7]):
+                raise ValueError(f'{path}:{rows.line_num}: invalid duration')
+            blood, rust = map(int, row[5:7])
+            if row[7] != f'{float(blood) / float(rust):.6f}':
+                raise ValueError(f'{path}:{rows.line_num}: inconsistent ratio')
+            yield key, (blood, rust)
+    if missing:
+        raise ValueError(f'{path}: missing timing {missing.pop()}')
 
 
 def load(folder, require_identity):
@@ -40,24 +62,8 @@ def load(folder, require_identity):
             path = folder / f'{mode}{run}.csv'
             if path.stat().st_mtime_ns > completed.st_mtime_ns:
                 raise ValueError(f'Stale rounds.complete: {path}')
-            missing = EXPECTED.copy()
-            with path.open(newline='') as f:
-                rows = csv.reader(f, strict=True)
-                if next(rows, None) != HEADER:
-                    raise ValueError(f'Invalid header: {path}')
-                for row in rows:
-                    key = tuple(row[:5])
-                    if len(row) != len(HEADER) or key not in missing:
-                        raise ValueError(f'{path}:{rows.line_num}: unexpected or duplicate row {key}')
-                    missing.remove(key)
-                    if not all(re.fullmatch('[1-9][0-9]{0,38}', v) for v in row[5:7]):
-                        raise ValueError(f'{path}:{rows.line_num}: invalid duration')
-                    blood, rust = map(int, row[5:7])
-                    if row[7] != f'{float(blood) / float(rust):.6f}':
-                        raise ValueError(f'{path}:{rows.line_num}: inconsistent ratio')
-                    samples.setdefault((direction, *key), []).append((blood, rust))
-            if missing:
-                raise ValueError(f'{path}: missing timing {missing.pop()}')
+            for key, timing in read_timings(path):
+                samples.setdefault((direction, *key), []).append(timing)
     # Reading the identity can update atime without changing the run.
     current = marker.stat()
     if completed.st_ino != current.st_ino or completed.st_ctime_ns != current.st_ctime_ns:
@@ -93,11 +99,11 @@ def report(snapshots, first_place):
     return int(first_place and not passed)
 
 
-def comparison(parent, candidate, backend, lengths):
+def comparison(parent, candidate, backend, lengths, selected_layout):
     targets = []
     regressions = {}
     for (direction, b, precision, n, signal, layout), runs in candidate.items():
-        if (b, signal, layout) != (backend, 'nonzero', 'interleaved'):
+        if (b, signal, layout) != (backend, 'nonzero', selected_layout):
             continue
         before = [t for t, _ in parent[direction, b, precision, n, signal, layout]]
         after = [t for t, _ in runs]
@@ -116,8 +122,8 @@ def comparison(parent, candidate, backend, lengths):
     return meets_mean(medians), wins, regressions
 
 
-def retain(pairs, backend, lengths):
-    results = [comparison(parent, candidate, backend, lengths) for parent, candidate in pairs]
+def retain(pairs, backend, lengths, layout):
+    results = [comparison(parent, candidate, backend, lengths, layout) for parent, candidate in pairs]
     failed = not all(ok for ok, _, _ in results)
     rerun = len(results) == 1 and results[0][1] < 4
     initial, latest = results[0][2], results[-1][2]
@@ -133,7 +139,7 @@ def retain(pairs, backend, lengths):
         else:
             status = 'not reproduced'
         print(backend, *key, f'>5% regression ({status})', file=sys.stderr)
-    print('FAIL' if failed else 'RERUN' if rerun else 'PASS', file=sys.stderr)
+    print(layout, 'FAIL' if failed else 'RERUN' if rerun else 'PASS', file=sys.stderr)
     return int(failed or rerun)
 
 
@@ -145,6 +151,7 @@ def main(argv=None):
     mode.add_argument('--control', nargs=2, metavar=('BUILD', 'COPY'))
     mode.add_argument('--retain', nargs=2, metavar=('PARENT', 'CANDIDATE'))
     parser.add_argument('--backend', choices=BACKENDS)
+    parser.add_argument('--layout', choices=LAYOUTS, help='control or retention layout (default: interleaved)')
     parser.add_argument('--lengths', nargs='+', type=int)
     parser.add_argument('--repeat', nargs=2, metavar=('PARENT2', 'CANDIDATE2'))
     args = parser.parse_args(argv)
@@ -159,6 +166,8 @@ def main(argv=None):
             parser.error('targets must be distinct scored lengths')
         names = args.retain + (args.repeat or [])
     else:
+        if args.layout:
+            parser.error('--layout requires --control or --retain')
         if not args.phases or args.backend or args.lengths or args.repeat:
             parser.error('provide phase names only, or use --retain')
         names = args.phases
@@ -174,6 +183,7 @@ def main(argv=None):
     except (OSError, ValueError, csv.Error) as error:
         parser.error(str(error))
     if args.control or args.retain:
+        layout = args.layout or 'interleaved'
         runs, builds = zip(*identities.values())
         if runs[::2] != runs[1::2]:
             parser.error('measure each pair together in one rounds.sh invocation')
@@ -185,16 +195,16 @@ def main(argv=None):
         noisy = False
         for backend in BACKENDS:
             for before, after in (names, names[::-1]):
-                flags = comparison(snapshots[before], snapshots[after], backend, ())
+                flags = comparison(snapshots[before], snapshots[after], backend, (), layout)
                 for key, count in sorted(flags.items()):
                     if count >= 4:
                         print(after, backend, *key, 'false regression on identical code', file=sys.stderr)
                         noisy = True
-        print('NOISY' if noisy else 'PASS', file=sys.stderr)
+        print(layout, 'NOISY' if noisy else 'PASS', file=sys.stderr)
         return int(noisy)
     if args.retain:
         pairs = [(snapshots[p], snapshots[c]) for p, c in zip(names[::2], names[1::2])]
-        return retain(pairs, args.backend, args.lengths)
+        return retain(pairs, args.backend, args.lengths, layout)
     return report(snapshots, args.first_place)
 
 

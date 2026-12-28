@@ -137,12 +137,17 @@ records a shared run ID and each Blood client's SHA-256. The runner uses
 `score.py` rejects interrupted runs and changed clients. Legacy paired CSVs
 with empty markers remain readable for standalone reporting only. Rerun
 `rounds.sh` together on the snapshots before using any timing gate.
-Only nonzero interleaved calls
-at the original nine lengths count. The other eleven lengths are holdouts.
+Only nonzero interleaved calls at the original nine lengths count toward
+the first-place score. The other eleven lengths are holdouts.
 `score.py` takes each library's median across five rounds before dividing,
 then prints geometric mean and worst ratio per backend, precision and direction.
 
 ### Timing gates
+
+`--control` and `--retain` each check one layout per invocation. Both default
+to `interleaved` and print the layout with the verdict. To evaluate both,
+run each gate again with `--layout split` on the same snapshots. A pass for
+one layout says nothing about the other.
 
 Before judging a candidate, run two copies of the same `blood-compare`
 binary under distinct snapshot names in the same `rounds.sh` invocation.
@@ -150,6 +155,24 @@ binary under distinct snapshot names in the same `rounds.sh` invocation.
 and tests both orders on both backends. Exit 1 (`NOISY`) means an unchanged
 case would fail the four-round regression rule. Investigate timing conditions
 before attributing a slowdown to code. This does not waive the retention gate.
+
+If process-to-process variation trips the control, use `LAUNCHES=5` for
+both the comparison and its independent repeat. Choose the setting before
+timing, use fresh names, and include an identical copy in each run:
+
+```sh
+LAUNCHES=5 tools/compare/rounds.sh build candidate copy
+python3 tools/compare/score.py --control build copy
+python3 tools/compare/score.py --control build copy --layout split
+```
+
+This takes about five times as long. Each of the five rounds now alternates
+phase and library order across five complete launches. For each row, the
+runner takes the median of the five Blood medians and separately the median
+of the five Rust medians, then recomputes their ratio. It keeps the individual
+CSVs (e.g. `bench1.3.csv` for round 1, launch 3). The default is one launch
+per round. Neither mode changes the five-round scoring rules. If the control
+still fails, treat the comparison as inconclusive.
 
 ```sh
 python3 tools/compare/score.py --first-place candidate > .amp/in/orb-backup/scores.csv
@@ -169,7 +192,7 @@ Holdouts are 512, 2048, 16384, 960, 1440, 992, 1054, 984, 1066, 1153 and 1297.
 
 `--retain PARENT CANDIDATE` tests Blood time only. Select `scalar` or `simd`
 and one or more distinct scored lengths **before** measuring. Run both phases
-together with `rounds.sh`. For nonzero interleaved calls, pool both precisions
+together with `rounds.sh`. For nonzero calls in the selected layout, pool both precisions
 and directions across those targets. The geometric mean of candidate/parent
 median times must be ≤ 0.95. The corresponding single-round geometric mean
 must be < 1 in at least four rounds, or an independent pair (`--repeat`) must
@@ -177,7 +200,7 @@ also meet the 0.95 threshold. Use fresh phase names for the second invocation.
 The scorer requires the same parent and candidate binaries in the same roles,
 with matching run IDs within each pair and a different ID for the second run.
 
-For the selected backend, a median slowdown > 5% at **any** individual length,
+For the selected backend and layout, a median slowdown > 5% at **any** individual length,
 precision and direction (including holdouts) fails if > 5% in at least four
 rounds or reproduced in the independent pair. Otherwise it requires a rerun;
 a clean repeat clears a tentative slowdown. Retention writes only to stderr.

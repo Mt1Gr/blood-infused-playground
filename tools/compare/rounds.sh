@@ -5,6 +5,8 @@ base=$(realpath "$(dirname "$0")/../../.amp/in/orb-backup")
 checker="$base/compare/target/release/bloodfft-compare"
 pin=(taskset -c "${CPU:-$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')}")
 phases=("$@")
+launches=${LAUNCHES:-1}
+[[ $launches == 1 || $launches == 5 ]] || { echo 'LAUNCHES must be 1 or 5' >&2; exit 2; }
 (( $# )) || { echo 'usage: rounds.sh paired0 [candidate ...]' >&2; exit 2; }
 # Concurrent writers could otherwise mix CSVs even with distinct run IDs.
 exec 9<"$base/phases"
@@ -19,18 +21,25 @@ done
 # A rerun replaces files one at a time. Never score a partially replaced set.
 for phase in "$@"; do rm -f "$base/phases/$phase/rounds.complete"; done
 for round in {1..5}; do
-    for ((i=0; i<$#; i++)); do
-        phase=${phases[round%2 ? i : $#-1-i]}
+    for ((step=0; step<launches*$#; step++)); do
+        launch=$((step / $# + 1))
+        i=$((step % $#))
+        phase=${phases[(round+launch)%2 ? $#-1-i : i]}
         dir="$base/phases/$phase"
         for mode in bench inverse; do
-            if ((round%2)); then
+            out="$dir/$mode$round.csv"
+            if ((launches > 1)); then out="$dir/$mode$round.$launch.csv"; fi
+            if (((round+launch)%2 == 0)); then
                 "${pin[@]}" "$dir/blood-compare" "$mode" holdouts > "$dir/$mode.tsv"
-                "${pin[@]}" "$checker" "$mode" holdouts < "$dir/$mode.tsv" > "$dir/$mode$round.csv"
+                "${pin[@]}" "$checker" "$mode" holdouts < "$dir/$mode.tsv" > "$out"
             else
-                "${pin[@]}" "$checker" "$mode" holdouts "$dir/blood-compare" > "$dir/$mode$round.csv"
+                "${pin[@]}" "$checker" "$mode" holdouts "$dir/blood-compare" > "$out"
+            fi
+            if ((launch == launches && launches > 1)); then
+                python3 -B "$(dirname "$0")/median.py" "$dir/$mode$round" > "$dir/$mode$round.csv"
             fi
         done
-        echo "round $round: $phase"
+        echo "round $round, launch $launch: $phase"
     done
 done
 for phase in "$@"; do
