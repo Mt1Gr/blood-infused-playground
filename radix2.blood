@@ -38,15 +38,22 @@ priv fn radix_table(n: u64) -> Vec<f32> {
 
 // Only touch the first n entries: Bluestein may borrow a larger workspace.
 priv fn radix2(mut re: [f32], mut im: [f32], n: u64, table: Vec<Complex>, rotations: [f32]) {
+    // Reverse only the middle bits. The outer bits 01 always swap with
+    // 10, while 00 and 11 share the same ordering test. For n < 4 the
+    // permutation is the identity and the loop is empty.
+    let half = n / 2
     let j = 0u64
-    for i in 1..n {
-        // Incrementing i flips its low trailing_zeros(i) + 1 bits.
-        // In reversed order the same carry flips the high bits.
-        j = j ^ (n - ((n / 2) >> i.trailing_zeros()))
+    for k in 0..(n / 4) {
+        let i = 2 * k
+        re.swap(i + 1, j + half)
+        im.swap(i + 1, j + half)
         if i < j {
             re.swap(i, j)
             im.swap(i, j)
+            re.swap(i + half + 1, j + half + 1)
+            im.swap(i + half + 1, j + half + 1)
         }
+        j = j ^ (half - ((half / 2) >> (k + 1).trailing_zeros()))
     }
     let width = 2u64
     // After bit reversal each quartet is in 0,2,1,3 order. Combine the
@@ -270,5 +277,61 @@ priv fn wide_five(re: [f32], im: [f32], mut r: [f32], mut s: [f32], table: [f32]
                 write_wide(mut r, mut s, j + (5 - bin) * p, xr + sr, yi - si)
             }
         }
+    }
+}
+
+// Unlike wide_stage, keep both halves available for the last rotation
+// instead of writing the four results back to the split buffer.
+@inline(always)
+@overflow(wrap)
+priv fn four_columns(re: [f32], im: [f32], w: [f32], i: u64, t: u64, h: u64) ->
+    (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>,
+     simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let x = std.simd.f32x8.load_slice(re, i)
+    let y = std.simd.f32x8.load_slice(im, i)
+    let (u, v) = rotate_wide(std.simd.f32x8.load_slice(re, i + h), std.simd.f32x8.load_slice(im, i + h), w, t, h)
+    let (ar, ai) = rotate_wide(std.simd.f32x8.load_slice(re, i + 2 * h), std.simd.f32x8.load_slice(im, i + 2 * h), w, t + 2 * h, 2 * h)
+    let (br, bi) = rotate_wide(std.simd.f32x8.load_slice(re, i + 3 * h), std.simd.f32x8.load_slice(im, i + 3 * h), w, t + 3 * h, 2 * h)
+    ((x + u) + (ar + br), (y + v) + (ai + bi), (x - u) + (ai - bi), (y - v) + (br - ar),
+     (x + u) - (ar + br), (y + v) - (ai + bi), (x - u) - (ai - bi), (y - v) - (br - ar))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn emit_pair(mut out: [Complex], i: u64, w: [f32], sign: f32, x: simd<f32, 8>, y: simd<f32, 8>, a: simd<f32, 8>, b: simd<f32, 8>) {
+    let n = out.len()
+    let (u, v) = rotate_wide(a, b, w, n - 8 + i, n / 2)
+    let lanes = 8u64
+    let j = i + n / 2
+    // Prove both ranges before extracting lanes so each loop can store
+    // consecutive complex values without checking individual components.
+    assert n >= lanes && i <= n - lanes && j <= n - lanes
+    let top = std.simd.f32x8.splat(sign) * (y + v)
+    let bottom = std.simd.f32x8.splat(sign) * (y - v)
+    for k in 0..lanes {
+        out[i + k] = Complex { re: std.simd.f32x8.lane(x + u, k), im: std.simd.f32x8.lane(top, k) }
+    }
+    for k in 0..lanes {
+        out[j + k] = Complex { re: std.simd.f32x8.lane(x - u, k), im: std.simd.f32x8.lane(bottom, k) }
+    }
+}
+
+// Combine even and odd radix-4 results directly in the destination. The
+// last three stages use the same rotations and FMA order as wide_stage.
+@inline(never)
+@overflow(wrap)
+priv fn finish_eight(mut out: [Complex], re: [f32], im: [f32], w: [f32], sign: f32) {
+    let h = out.len() / 8
+    assert out.len() <= re.len() && out.len() <= im.len() && out.len() <= w.len() / 2 + 4
+    let lanes = 8u64
+    for chunk in 0..(h / lanes) {
+        let i = chunk * lanes
+        let t = 2 * h - 8 + i
+        let (r0, s0, r1, s1, r2, s2, r3, s3) = four_columns(re, im, w, i, t, h)
+        let (u0, v0, u1, v1, u2, v2, u3, v3) = four_columns(re, im, w, i + 4 * h, t, h)
+        emit_pair(mut out, i, w, sign, r0, s0, u0, v0)
+        emit_pair(mut out, i + h, w, sign, r1, s1, u1, v1)
+        emit_pair(mut out, i + 2 * h, w, sign, r2, s2, u2, v2)
+        emit_pair(mut out, i + 3 * h, w, sign, r3, s3, u3, v3)
     }
 }

@@ -29,12 +29,17 @@ for round in {1..5}; do
         for mode in bench inverse; do
             out="$dir/$mode$round.csv"
             if ((launches > 1)); then out="$dir/$mode$round.$launch.csv"; fi
-            if (((round+launch)%2 == 0)); then
-                "${pin[@]}" "$dir/blood-compare" "$mode" holdouts > "$dir/$mode.tsv"
-                "${pin[@]}" "$checker" "$mode" holdouts < "$dir/$mode.tsv" > "$out"
-            else
-                "${pin[@]}" "$checker" "$mode" holdouts "$dir/blood-compare" > "$out"
-            fi
+            # Keep snapshot names out of argv[0] and the inherited environment.
+            (
+                cd "$dir"
+                unset PWD OLDPWD
+                if (((round+launch)%2 == 0)); then
+                    "${pin[@]}" ./blood-compare "$mode" holdouts > "$mode.tsv"
+                    "${pin[@]}" "$checker" "$mode" holdouts < "$mode.tsv" > "$out"
+                else
+                    "${pin[@]}" "$checker" "$mode" holdouts ./blood-compare > "$out"
+                fi
+            )
             if ((launch == launches && launches > 1)); then
                 python3 -B "$(dirname "$0")/median.py" "$dir/$mode$round" > "$dir/$mode$round.csv"
             fi

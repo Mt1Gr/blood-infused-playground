@@ -97,7 +97,7 @@ test "strict backends reuse oversized scratch without allocations or copies in a
         if vector && native_backend() == .Scalar { continue }
         // Rader dirties all three regions before radix-2, packed and indexed
         // mixed passes, prime bases 17/31/41, and Bluestein reuse them.
-        for n in [1201u64, 256, 1024, 480, 1200, 77, 289, 1023, 1025, 1054, 47] {
+        for n in [1201u64, 256, 1024, 4096, 480, 1200, 77, 289, 1023, 1025, 1054, 47] {
             let p = if vector { Plan.simd(n)? } else { Plan.scalar(n)? }
             let q = if vector { Plan64.simd(n)? } else { Plan64.scalar(n)? }
             let r = Vec.filled<f32>(2 * n, 0.0)
@@ -264,6 +264,39 @@ test "strict plans never substitute the other backend" {
         assert Plan.simd(n)?.backend() == native_backend()
         assert Plan64.simd(n)?.backend() == native_backend()
         assert cache.plan(n)?.backend() == native_backend()
+    }
+}
+
+test "4096-point SIMD layouts agree at every bin in each direction" {
+    if native_backend() == .Scalar { return }
+    let n = 4096u64
+    let p = Plan.simd(n)?
+    let q = Plan64.simd(n)?
+    let work = p.buffered_workspace()
+    let work64 = q.buffered_workspace()
+    let re = Vec.filled<f32>(n, 0.0)
+    let im = re.clone()
+    let data = Vec.filled(n, Complex { re: 0.0, im: 0.0 })
+    let a = Vec.filled<f64>(n, 0.0)
+    let b = a.clone()
+    let packed = Vec.filled(n, Complex64 { re: 0.0, im: 0.0 })
+    for dir in [Direction.Forward, Direction.Inverse] {
+        for i in 0..n {
+            a[i] = (i * 13 % 29).to_f64() / 16.0 - 0.75
+            b[i] = (i * 5 % 11).to_f64() / 8.0 - 0.5
+            packed[i] = Complex64 { re: a[i], im: b[i] }
+            re[i] = a[i].to_f32()
+            im[i] = b[i].to_f32()
+            data[i] = Complex { re: re[i], im: im[i] }
+        }
+        p.batch(dir, mut re, mut im, mut work)?
+        p.interleaved(dir, mut data, mut work)?
+        q.batch(dir, mut a, mut b, mut work64)?
+        q.interleaved(dir, mut packed, mut work64)?
+        for k in 0..n {
+            assert re[k].to_bits() == data[k].re.to_bits() && im[k].to_bits() == data[k].im.to_bits()
+            assert a[k].to_bits() == packed[k].re.to_bits() && b[k].to_bits() == packed[k].im.to_bits()
+        }
     }
 }
 

@@ -187,6 +187,25 @@ priv fn unpack_four(data: [Complex], mut out: Pair, sign: f32, reverse: bool, ve
     }
 }
 
+// Only powers of four end with a fused radix-4 and a single radix-2.
+// Keep smaller transforms on the single-pass schedule.
+priv fn direct_end(p: Plan) -> bool {
+    p.algorithm() == .Radix2 && p.backend != .Scalar && p.len() >= 4096 && p.len().trailing_zeros() % 2 == 0
+}
+
+// After the bit-reversed input pass, each eighth is independent until
+// the last three stages. Finish it while its data is still cache-local.
+@inline(never)
+priv fn prepare_eight(p: Plan, data: [Complex], mut adapter: Pair, sign: f32) {
+    unpack_four(data, mut adapter, sign, true, true)
+    let h = data.len() / 8
+    for k in 0..8 {
+        let re = adapter.re.slice_mut(k * h, (k + 1) * h)
+        let im = adapter.im.slice_mut(k * h, (k + 1) * h)
+        radix_stages(mut re, mut im, h, p.table, p.rotations, 8)
+    }
+}
+
 // Keep the transform out of the caller's interleaved batch loop for code size.
 @inline(never)
 priv fn transform_block(p: Plan, data: [Complex], mut work: Workspace, sign: f32) -> bool {
@@ -235,12 +254,19 @@ priv fn pack_block(mut output: [Complex], work: Workspace, in_kernel: bool, sign
 pub fn Plan.interleaved(p: Plan, direction: Direction, mut data: Vec<Complex>, mut work: Workspace) fails { TransformError } {
     validate(p, .Interleaved, data.len(), data.len(), work)?
     let sign: f32 = if direction == .Inverse { -1.0 } else { 1.0 }
+    let direct = direct_end(p)
     let start = 0u64
     while start < data.len() {
         let end = start + p.len()
-        let result = transform_block(p, data[start..end], mut work, sign)
-        let out = data.slice_mut(start, end)
-        pack_block(mut out, work, result, sign)
+        if direct {
+            prepare_eight(p, data[start..end], mut work.adapter, sign)
+            let out = data.slice_mut(start, end)
+            finish_eight(mut out, work.adapter.re, work.adapter.im, p.rotations, sign)
+        } else {
+            let result = transform_block(p, data[start..end], mut work, sign)
+            let out = data.slice_mut(start, end)
+            pack_block(mut out, work, result, sign)
+        }
         start = end
     }
 }
@@ -250,12 +276,18 @@ pub fn Plan.interleaved_into(p: Plan, direction: Direction, data: Vec<Complex>,
     validate(p, .Interleaved, data.len(), data.len(), work)?
     exact(data.len(), output.len(), output.len())?
     let sign: f32 = if direction == .Inverse { -1.0 } else { 1.0 }
+    let direct = direct_end(p)
     let start = 0u64
     while start < data.len() {
         let end = start + p.len()
-        let result = transform_block(p, data[start..end], mut work, sign)
         let out = output.slice_mut(start, end)
-        pack_block(mut out, work, result, sign)
+        if direct {
+            prepare_eight(p, data[start..end], mut work.adapter, sign)
+            finish_eight(mut out, work.adapter.re, work.adapter.im, p.rotations, sign)
+        } else {
+            let result = transform_block(p, data[start..end], mut work, sign)
+            pack_block(mut out, work, result, sign)
+        }
         start = end
     }
 }

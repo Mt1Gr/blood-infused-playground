@@ -134,6 +134,9 @@ and replaces the five rounds of timing CSVs. It clears `rounds.complete`
 before starting and restores it only after all rounds succeed. The marker
 records a shared run ID and each Blood client's SHA-256. The runner uses
 `flock` to prevent overlapping runs and `sha256sum` before and after timing.
+Both launch orders run `./blood-compare` from the snapshot directory with
+`PWD` and `OLDPWD` unset so the snapshot name affects neither the client's
+first argument nor its inherited environment.
 `score.py` rejects interrupted runs and changed clients. Legacy paired CSVs
 with empty markers remain readable for standalone reporting only. Rerun
 `rounds.sh` together on the snapshots before using any timing gate.
